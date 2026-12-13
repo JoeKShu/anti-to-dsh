@@ -1,0 +1,70 @@
+# anti-to-dsh-bridge v3.0.0
+
+把 DeepSeek Harness（DSH）桌面版/网页版变成一个可以被 **Google Antigravity** 实时指挥的"执行端"：
+Antigravity 通过本机回环 HTTP + NDJSON 事件流，直接在 **DSH 自己进程内** 新建会话、下发任务、
+中途无损纠偏、读取实时事件、审核并打回。所有指令都会出现在 DSH 侧边栏与聊天窗里，用户可随时围观、随时插话。
+
+本包是标准 **DSH Bundle**（`dsh.bundle.patch` → `cordis.patch.yml`，`- insert:` 挂载），
+零第三方依赖，只用 Node 原生 `http` / `crypto` / `fs` / `os` / `path`。
+
+## 它在 DSH 里挂载出的能力
+
+| 能力 | 说明 |
+| --- | --- |
+| 本机回环服务 | 默认 `http://127.0.0.1:3089`，仅绑定回环地址，强制 `Authorization: Bearer <token>` |
+| 会话接管 | `GET /sessions`、`GET /sessions/:id/state`、`GET /sessions/:id/events` |
+| 实时事件流 | `GET /sessions/:id/stream`（NDJSON，15s 心跳，可 `exitOnIdle=1` 自动收尾） |
+| 下发与纠偏 | `POST /sessions`、`POST /sessions/:id/prompt`（`mode: queue\|steer`） |
+| 会话管理 | `POST /sessions/:id/rename`、`/command`、`/cancel`、`/wait` |
+
+## `/anti` 斜杠命令（在 DSH 聊天框里直接用）
+
+| 命令 | 效果 |
+| --- | --- |
+| `/anti` 或 `/anti status` | 打印监听地址、当前模式、白名单、最近一次 Antigravity 请求时间、审计日志路径 |
+| `/anti pause` | 立即熔断：除 `GET /health` 外**所有**路由返回 `423` (`bridge/paused`) |
+| `/anti resume` 或 `/anti full` | 恢复全量放行 |
+| `/anti readonly` | 只读：仅放行 `/health`、`/sessions`、`/sessions/:id/state`、`/sessions/:id/events`、`/sessions/:id/stream`；写操作返回 `403` (`bridge/read-only`) |
+| `/anti rotate` | 生成新的 32 字节随机 token 写入 `~/.dsh/.anti-to-dsh-token`，旧连接与旧 CLI 立即失效 |
+
+模式变更会持久化到 `~/.dsh/.anti-to-dsh-control.json`，**重启桌面版后仍然保留**。
+
+## 配置项
+
+```yaml
+- insert:
+    - id: anti-to-dsh-bridge
+      name: anti-to-dsh-bridge
+      inject: [sessionController, workspaceController]
+      config:
+        host: 127.0.0.1              # 仅支持回环地址
+        port: 3089                   # 监听端口
+        mode: full                   # full | readonly | paused（运行时以控制文件为准）
+        allowedWorkspaces: []        # 空数组 = 不限制；非空 = 只暴露这些目录（含子目录）内的会话
+        auditLog: true               # 追加 ~/.dsh/anti-to-dsh-audit.jsonl
+```
+
+## 安全边界
+
+- 服务**只**监听回环地址，不接受外部网络连接；所有请求都要带 `~/.dsh/.anti-to-dsh-token` 里的 Bearer token。
+- `allowedWorkspaces` 非空时属于**硬白名单**：`GET /sessions` 只返回 `cwd` 在白名单内（或其子目录内）的会话；
+  针对具体 `sessionId` 的读写与流接口、以及 `POST /sessions` 都会校验目标 `cwd`，越界一律 `403` (`bridge/workspace-denied`)。
+  无法确认工作区的会话按"拒绝"处理（fail-closed）。
+- 审计日志按请求一行 JSON 记录 `time` / `method` / `path` / `mode` / `status` / `sessionId` / `cwd` / `action` / `summary`，
+  不含消息正文与 token；`/health` 不记录。文件超过 5 MiB 会自动滚动为 `.1`。
+- DSH 退出或插件被禁用时会立刻结束所有活跃事件流、`closeAllConnections()` 并清理 `~/.dsh/.anti-to-dsh-state.json`，
+  Antigravity 侧不会挂在半死的连接上。
+
+## 健康检查
+
+```bash
+curl -H "Authorization: Bearer $(cat ~/.dsh/.anti-to-dsh-token)" http://127.0.0.1:3089/health
+```
+
+返回 `plugin: "anti-to-dsh-bridge"`、`version`、`mode`、`allowedWorkspaces`、`lastRequestAt`、`sessionsCount`、
+`pendingInputs`、`capabilities` 等字段。`/health` 不受三态闸门影响，因此熔断状态下仍可探活。
+
+## 版本
+
+- 2.0.0 — 标准 Bundle 化；新增三态闸门、`/anti` 命令、工作区白名单、审计日志、瞬断清理。
+- 1.0.x — 初版 Cordis 插件（仅 `/health` + 会话读写 + 事件流）。

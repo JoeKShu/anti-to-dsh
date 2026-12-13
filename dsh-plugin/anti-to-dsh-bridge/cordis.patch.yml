@@ -1,0 +1,19 @@
+# anti-to-dsh-bridge — standard DSH bundle patch (v3.0.0)
+#
+# Mounts the loopback bridge next to the running Desktop/Web profile.
+# `mode: full` allows every write route; switch it at runtime with the native
+# `/anti` slash command (pause | resume | readonly | full | rotate). The runtime
+# mode is persisted to ~/.dsh/.anti-to-dsh-control.json.
+#
+# `allowedWorkspaces: []` means "no restriction". Put absolute directories in
+# the list to expose only the sessions whose cwd lives inside them.
+- insert:
+    - id: anti-to-dsh-bridge
+      name: anti-to-dsh-bridge
+      inject: [sessionController, workspaceController]
+      config:
+        host: 127.0.0.1
+        port: 3089
+        mode: full
+        allowedWorkspaces: []
+        auditLog: true
