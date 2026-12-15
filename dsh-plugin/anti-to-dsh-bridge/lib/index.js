@@ -9,14 +9,36 @@ export const name = "anti-to-dsh-bridge";
 export const inject = ["sessionController", "workspaceController"];
 
 export const PLUGIN_ID = "anti-to-dsh-bridge";
-export const PLUGIN_VERSION = "3.1.0";
+export const PLUGIN_VERSION = "3.1.1";
 
 export const Config = z.object({
-  host: z.string().default("127.0.0.1").description("监听地址（强烈建议仅保留 127.0.0.1）"),
-  port: z.natural().min(1024).max(65535).default(3089).description("本地桥接端口"),
-  mode: z.union(["full", "readonly", "paused"]).default("full").description("默认闸门模式：full(全权) / readonly(只读) / paused(熔断)"),
-  allowedWorkspaces: z.array(z.string()).default([]).description("允许 Antigravity 访问的工作区绝对路径白名单，空数组表示不限制"),
-  auditLog: z.boolean().default(true).description("是否记录操作审计日志到 ~/.dsh/anti-to-dsh-audit.jsonl"),
+  mode: z
+    .union(["full", "readonly", "paused"])
+    .default("full")
+    .description("默认闸门模式：full(全权) / readonly(只读) / paused(熔断)，修改后立即生效")
+    .volatile(),
+  allowedWorkspaces: z
+    .array(z.string())
+    .default([])
+    .description("允许 Antigravity 访问的工作区绝对路径白名单（空数组表示不限制，修改后立即生效）")
+    .volatile(),
+  auditLog: z
+    .boolean()
+    .default(true)
+    .description("是否记录操作审计日志到 ~/.dsh/anti-to-dsh-audit.jsonl（修改后立即生效）")
+    .volatile(),
+  host: z
+    .string()
+    .default("127.0.0.1")
+    .description("监听地址（强烈建议仅保留 127.0.0.1；修改后需重启桌面版生效）")
+    .volatile(),
+  port: z
+    .natural()
+    .min(1024)
+    .max(65535)
+    .default(3089)
+    .description("本地桥接端口（修改后需重启桌面版生效）")
+    .volatile(),
 });
 
 const DEFAULT_HOST = "127.0.0.1";
@@ -309,24 +331,34 @@ function isReadOnlyRoute(method, pathname) {
 /* plugin                                                              */
 /* ------------------------------------------------------------------ */
 
+function readCfg(val, fallback) {
+  const raw = val && typeof val === "object" && typeof val.get === "function" ? val.get() : val;
+  return raw === undefined ? fallback : raw;
+}
+
 export function apply(ctx, config = {}) {
-  const host = config.host || process.env.DSH_BRIDGE_HOST || DEFAULT_HOST;
-  const port = Number(config.port || process.env.DSH_BRIDGE_PORT || DEFAULT_PORT);
+  const host = String(readCfg(config.host, "") || process.env.DSH_BRIDGE_HOST || DEFAULT_HOST);
+  const port = Number(readCfg(config.port, 0) || process.env.DSH_BRIDGE_PORT || DEFAULT_PORT);
+  // Configured host/port (pending restart) vs. the values the HTTP server actually bound to.
+  let pendingHost = host;
+  let pendingPort = port;
+  let restartRequired = false;
   const dshHome = process.env.DSH_HOME || path.join(os.homedir(), ".dsh");
 
-  const tokenFile = config.tokenFile || path.join(dshHome, TOKEN_FILE_NAME);
-  const controlFile = config.controlFile || path.join(dshHome, CONTROL_FILE_NAME);
-  const auditFile = config.auditFile || path.join(dshHome, AUDIT_FILE_NAME);
+  const tokenFile = readCfg(config.tokenFile, "") || path.join(dshHome, TOKEN_FILE_NAME);
+  const controlFile = readCfg(config.controlFile, "") || path.join(dshHome, CONTROL_FILE_NAME);
+  const auditFile = readCfg(config.auditFile, "") || path.join(dshHome, AUDIT_FILE_NAME);
   const stateFile = path.join(dshHome, STATE_FILE_NAME);
 
-  const auditEnabled = config.auditLog !== false;
-  const whitelist = normalizeWhitelist(config.allowedWorkspaces);
-  const whitelistActive = whitelist.length > 0;
+  let auditEnabled = readCfg(config.auditLog, true) !== false;
+  let whitelist = normalizeWhitelist(readCfg(config.allowedWorkspaces, []));
+  let whitelistActive = whitelist.length > 0;
 
   let currentToken = ensureToken(tokenFile);
 
-  const configuredMode = typeof config.mode === "string" ? config.mode.trim().toLowerCase() : "";
-  const configuredEffective = MODES.includes(configuredMode) ? configuredMode : MODE_FULL;
+  const rawConfiguredMode = readCfg(config.mode, "");
+  const configuredMode = typeof rawConfiguredMode === "string" ? rawConfiguredMode.trim().toLowerCase() : "";
+  let configuredEffective = MODES.includes(configuredMode) ? configuredMode : MODE_FULL;
   const persisted = readControlState(controlFile);
   // A persisted gate wins only when it was written under the same configured default;
   // otherwise the user just edited config.mode in the plugin settings and that wins.
@@ -622,6 +654,37 @@ export function apply(ctx, config = {}) {
     return { selected, result: result ?? null, savedDefault };
   }
 
+  function syncLiveConfig() {
+    try {
+      const nextAudit = readCfg(config.auditLog, true) !== false;
+      if (nextAudit !== auditEnabled) {
+        auditEnabled = nextAudit;
+        log("info", `live config: auditLog -> ${auditEnabled}`);
+      }
+      const nextWhitelist = normalizeWhitelist(readCfg(config.allowedWorkspaces, []));
+      if (JSON.stringify(nextWhitelist) !== JSON.stringify(whitelist)) {
+        whitelist = nextWhitelist;
+        whitelistActive = whitelist.length > 0;
+        log("info", `live config: allowedWorkspaces -> ${whitelist.length} entries`);
+      }
+      const rawNextMode = readCfg(config.mode, "");
+      const nextModeStr = typeof rawNextMode === "string" ? rawNextMode.trim().toLowerCase() : "";
+      if (MODES.includes(nextModeStr) && nextModeStr !== configuredEffective) {
+        configuredEffective = nextModeStr;
+        setMode(nextModeStr, "settings-ui");
+      }
+    } catch {
+      // ignore live config sync errors
+    }
+  }
+
+  ctx.on("settings/document-updated", (ns) => {
+    if (!ns || ns === PLUGIN_ID) syncLiveConfig();
+  });
+  ctx.on("app-boot/config-reload", () => {
+    syncLiveConfig();
+  });
+
   /* ---------------- /anti slash command ---------------- */
 
   function statusText() {
@@ -697,6 +760,221 @@ export function apply(ctx, config = {}) {
         // ignore
       }
     };
+  });
+
+  /* ---------------- plugin-manager settings bridge ---------------- */
+
+  const SETTINGS_BRIDGE_PREFIX = "/api/anti-to-dsh-bridge";
+
+  function isSettingsBridgeRequestAllowed(req) {
+    const hostHeader = req.headers?.host;
+    if (typeof hostHeader !== "string" || !hostHeader) return false;
+    if (req.headers["sec-fetch-site"] === "cross-site") return false;
+    const origin = req.headers.origin;
+    if (origin !== undefined) {
+      try {
+        if (new URL(origin).host !== hostHeader) return false;
+      } catch {
+        return false;
+      }
+    }
+    const remote = req.socket?.remoteAddress || "";
+    return remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+  }
+
+  function settingsConfigPayload() {
+    return {
+      ok: true,
+      plugin: PLUGIN_ID,
+      version: PLUGIN_VERSION,
+      hostVersion: detectHostVersion(),
+      host: pendingHost,
+      port: pendingPort,
+      listeningHost: host,
+      listeningPort: port,
+      restartRequired,
+      pid: process.pid,
+      mode,
+      modeUpdatedAt,
+      modeUpdatedBy,
+      allowedWorkspaces: [...whitelist],
+      auditLog: auditEnabled,
+      auditFile,
+      lastRequestAt,
+      activeStreams: streamResponses.size,
+    };
+  }
+
+  async function persistSettingsPatch(patch, ops) {
+    try {
+      const settings = ctx.get?.("settings") ?? ctx.settings;
+      if (settings && typeof settings.mutate === "function") {
+        await settings.mutate(PLUGIN_ID, ops);
+        return { persisted: true, persistedVia: "settings.mutate" };
+      }
+      if (settings && typeof settings.update === "function") {
+        await settings.update(PLUGIN_ID, patch);
+        return { persisted: true, persistedVia: "settings.update" };
+      }
+      return {
+        persisted: false,
+        persistedVia: null,
+        message: "settings 服务不可用：改动已写入内存态，重启后会丢失",
+      };
+    } catch (err) {
+      return {
+        persisted: false,
+        persistedVia: null,
+        message: "写入 profile 配置失败：" + (err?.message || String(err)) + "（改动已在内存态生效）",
+      };
+    }
+  }
+
+  async function applySettingsPatch(body) {
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return { status: 400, data: { ok: false, error: { code: "bad-request", message: "invalid JSON body" } } };
+    }
+    const patch = {};
+    const ops = [];
+    if (body.mode !== undefined) {
+      const nextMode = typeof body.mode === "string" ? body.mode.trim().toLowerCase() : "";
+      if (!MODES.includes(nextMode)) {
+        return {
+          status: 400,
+          data: { ok: false, error: { code: "bad-request", message: "mode must be one of: " + MODES.join(" | ") } },
+        };
+      }
+      patch.mode = nextMode;
+      ops.push({ op: "set", path: ["mode"], value: nextMode });
+    }
+    if (body.allowedWorkspaces !== undefined) {
+      if (!Array.isArray(body.allowedWorkspaces) || body.allowedWorkspaces.some((item) => typeof item !== "string")) {
+        return {
+          status: 400,
+          data: { ok: false, error: { code: "bad-request", message: "allowedWorkspaces must be an array of strings" } },
+        };
+      }
+      const cleaned = body.allowedWorkspaces.map((item) => item.trim()).filter(Boolean);
+      patch.allowedWorkspaces = cleaned;
+      ops.push({ op: "set", path: ["allowedWorkspaces"], value: cleaned });
+    }
+    if (body.auditLog !== undefined) {
+      if (typeof body.auditLog !== "boolean") {
+        return { status: 400, data: { ok: false, error: { code: "bad-request", message: "auditLog must be a boolean" } } };
+      }
+      patch.auditLog = body.auditLog;
+      ops.push({ op: "set", path: ["auditLog"], value: body.auditLog });
+    }
+    if (body.host !== undefined) {
+      const nextHost = typeof body.host === "string" ? body.host.trim() : "";
+      if (!nextHost || /\s/.test(nextHost)) {
+        return { status: 400, data: { ok: false, error: { code: "bad-request", message: "host must be a non-empty string without whitespace" } } };
+      }
+      patch.host = nextHost;
+      ops.push({ op: "set", path: ["host"], value: nextHost });
+    }
+    if (body.port !== undefined) {
+      const nextPort = Number(body.port);
+      if (!Number.isInteger(nextPort) || nextPort < 1024 || nextPort > 65535) {
+        return { status: 400, data: { ok: false, error: { code: "bad-request", message: "port must be an integer within 1024-65535" } } };
+      }
+      patch.port = nextPort;
+      ops.push({ op: "set", path: ["port"], value: nextPort });
+    }
+    if (ops.length === 0) {
+      return { status: 400, data: { ok: false, error: { code: "bad-request", message: "no config field to update" } } };
+    }
+
+    // Hot-apply to memory state first so the change is effective even if persistence fails.
+    const changed = Object.keys(patch);
+    if (patch.mode !== undefined && (patch.mode !== configuredEffective || patch.mode !== mode)) {
+      configuredEffective = patch.mode;
+      setMode(patch.mode, "settings-ui");
+    }
+    if (patch.allowedWorkspaces !== undefined) {
+      whitelist = normalizeWhitelist(patch.allowedWorkspaces);
+      whitelistActive = whitelist.length > 0;
+    }
+    if (patch.auditLog !== undefined) auditEnabled = patch.auditLog;
+    if (patch.host !== undefined) pendingHost = patch.host;
+    if (patch.port !== undefined) pendingPort = patch.port;
+    restartRequired = pendingHost !== host || pendingPort !== port;
+
+    const persist = await persistSettingsPatch(patch, ops);
+    return {
+      status: 200,
+      data: {
+        ...settingsConfigPayload(),
+        persisted: persist.persisted,
+        persistedVia: persist.persistedVia,
+        changed,
+        message: persist.persisted ? "配置已保存" : persist.message,
+      },
+    };
+  }
+
+  ctx.inject(["webServer"], (sctx) => {
+    try {
+      const webServer = sctx.get?.("webServer") ?? sctx.webServer;
+      if (!webServer || typeof webServer.register !== "function") {
+        log("warn", "webServer service unavailable; plugin settings routes were not registered");
+        return;
+      }
+      const guard = (req, res, method) => {
+        if (!isSettingsBridgeRequestAllowed(req)) {
+          sendJson(res, 403, { ok: false, error: { code: "forbidden", message: "requests must come from the local host and same origin" } });
+          return false;
+        }
+        const actual = (req.method || "GET").toUpperCase();
+        if (actual !== method) {
+          sendJson(res, 405, { ok: false, error: { code: "method-not-allowed", message: "method not allowed: " + actual } });
+          return false;
+        }
+        return true;
+      };
+      const routes = [
+        {
+          kind: "exact",
+          path: SETTINGS_BRIDGE_PREFIX + "/config",
+          handler: async (req, res) => {
+            try {
+              const method = (req.method || "GET").toUpperCase();
+              if (method === "GET") {
+                if (!guard(req, res, "GET")) return;
+                return sendJson(res, 200, settingsConfigPayload());
+              }
+              if (method === "POST") {
+                if (!guard(req, res, "POST")) return;
+                const body = await readJsonBody(req);
+                const result = await applySettingsPatch(body);
+                return sendJson(res, result.status, result.data);
+              }
+              return sendJson(res, 405, { ok: false, error: { code: "method-not-allowed", message: "method not allowed: " + method } });
+            } catch (err) {
+              return sendJson(res, err?.statusCode || 500, { ok: false, error: formatError(err) });
+            }
+          },
+        },
+        {
+          kind: "exact",
+          path: SETTINGS_BRIDGE_PREFIX + "/rotate-token",
+          handler: async (req, res) => {
+            try {
+              if (!guard(req, res, "POST")) return;
+              return sendJson(res, 200, { ok: true, message: rotateToken() });
+            } catch (err) {
+              return sendJson(res, err?.statusCode || 500, { ok: false, error: formatError(err) });
+            }
+          },
+        },
+      ];
+      for (const route of routes) {
+        sctx.effect(() => webServer.register(route), "anti-to-dsh-bridge: " + route.path);
+      }
+      log("info", "plugin settings routes registered under " + SETTINGS_BRIDGE_PREFIX);
+    } catch (err) {
+      log("warn", "settings bridge registration failed: " + (err?.message || err));
+    }
   });
 
   /* ---------------- HTTP server ---------------- */
@@ -776,6 +1054,16 @@ export function apply(ctx, config = {}) {
         workspaceCreate: Boolean(ctx.workspaceController?.create),
         commandsExecute: Boolean((ctx.get?.("commands") ?? ctx.commands)?.execute),
         configSchema: true,
+        settingsForm: Boolean(
+          (() => {
+            try {
+              const forms = ctx.get?.("settings")?.describe?.();
+              return Array.isArray(forms) && forms.some((d) => d && d.ns === PLUGIN_ID);
+            } catch {
+              return false;
+            }
+          })(),
+        ),
         modes: MODES,
       },
     };

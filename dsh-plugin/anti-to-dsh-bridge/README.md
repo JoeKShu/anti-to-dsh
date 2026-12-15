@@ -1,4 +1,4 @@
-# anti-to-dsh-bridge v3.1.0
+# anti-to-dsh-bridge v3.1.1
 
 把 DeepSeek Harness（DSH）桌面版/网页版变成一个可以被 **Google Antigravity** 实时指挥的"执行端"：
 Antigravity 通过本机回环 HTTP + NDJSON 事件流，直接在 **DSH 自己进程内** 新建会话、下发任务、
@@ -46,7 +46,7 @@ Antigravity 通过本机回环 HTTP + NDJSON 事件流，直接在 **DSH 自己�
         auditLog: true               # 追加 ~/.dsh/anti-to-dsh-audit.jsonl
 ```
 
-> v3.1.0 起插件导出 `Config` Schema（`@deepseek-ai/schemastery` 可选 peer），DSH 插件管理页会直接渲染上述配置项的可视化表单。
+> v3.1.1 起插件通过 `dsh.client` + `lib/client.js` 注册 `plugins.bundle.config` / `plugins.row.config` slot，在 DSH「插件管理 → anti-to-dsh-bridge 详情页」直接渲染可视化配置卡片（闸门模式、工作区白名单、审计开关、监听地址/端口、Token 轮换）。配置读写走内置同源设置路由 `GET/POST /api/anti-to-dsh-bridge/config` 与 `POST /api/anti-to-dsh-bridge/rotate-token`，并同步写回 profile（`settings.mutate`）。
 
 ## 安全边界
 
@@ -71,6 +71,7 @@ curl -H "Authorization: Bearer $(cat ~/.dsh/.anti-to-dsh-token)" http://127.0.0.
 
 ## 版本
 
+- 3.1.1 — 修复 v3.1.0 仅导出宿主 `Config` Schema 且缺少 `.volatile()` 导致 DSH `0.3.0-rc.2` 插件详情页无可视化配置表单的问题：补齐 `.volatile()` 热更新与 `capabilities.settingsForm` 自检；新增零构建浏览器半侧 `lib/client.js`（`dsh.client` + `plugins.bundle.config` / `plugins.row.config`）与内置同源设置路由 `GET/POST /api/anti-to-dsh-bridge/config`、`POST /api/anti-to-dsh-bridge/rotate-token`；修复 `/anti` 切换后在设置卡片切回默认模式的状态同步边界。
 - 3.1.0 — 导出 `Config` Schema 支持插件管理页可视化配置；新增会话级 `POST /sessions/:id/model`
   （思考强度/模型切换，默认仅当前会话生效）；`POST /sessions` 支持 `reasoningEffort`；人机并发礼让
   （运行中默认 `409 bridge/session-busy`）；实时捕获 `ask_user_question` 并推送 `bridge/question` /

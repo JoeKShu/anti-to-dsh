@@ -3,7 +3,7 @@
 让 **Antigravity** 直接指挥、实时监督、中途纠偏、并独立审核正在运行的
 **DeepSeek Harness 桌面版（DSH）** —— 而不是把它当成一个黑盒命令行。
 
-> 当前版本：**v3.1.0**（DSH 侧 Bundle `anti-to-dsh-bridge` **v3.1.0** + Antigravity 侧 Plugin `anti-to-dsh` **v3.1.0**）
+> 当前版本：**v3.1.1**（DSH 侧 Bundle `anti-to-dsh-bridge` **v3.1.1** + Antigravity 侧 Plugin `anti-to-dsh` **v3.1.1**）
 > 已验证运行时：DSH **0.3.0-rc.1 / 0.3.0-rc.2**（Bundle 声明的兼容范围 `>=0.2.2-rc.1 <0.4.0-0`）
 > 许可证：MIT
 
@@ -28,7 +28,7 @@
 │ Antigravity            │                    │ DeepSeek Harness 桌面版       │
 │                        │                    │                              │
 │ 标准 Plugin            │  HTTP 127.0.0.1    │ 标准 Bundle                  │
-│ anti-to-dsh v3.1.0     │   Bearer Token     │ anti-to-dsh-bridge v3.1.0    │
+│ anti-to-dsh v3.1.1     │   Bearer Token     │ anti-to-dsh-bridge v3.1.1    │
 │  ├─ SKILL.md           │ ─────────────────► │  ├─ cordis.patch.yml         │
 │  └─ scripts/           │                    │  ├─ lib/index.js (纯 Node)   │
 │      dsh-bridge.cmd ───┘                    │  └─ /anti 聊天框命令         │
@@ -47,12 +47,12 @@
 
 ```
 anti-to-dsh/
-├─ dsh-plugin/anti-to-dsh-bridge/      # DSH 侧标准 Bundle（v3.1.0）
+├─ dsh-plugin/anti-to-dsh-bridge/      # DSH 侧标准 Bundle（v3.1.1）
 │  ├─ package.json                     #   含 dsh.bundle.patch + dsh.compatibility
 │  ├─ cordis.patch.yml                 #   - insert: 标准挂载片段
 │  ├─ README.md                        #   插件管理详情页展示内容
 │  └─ lib/index.js                     #   路由 / 闸门 / /anti / 白名单 / 审计
-├─ plugin/anti-to-dsh/                 # Antigravity 侧标准 Plugin（v3.1.0）
+├─ plugin/anti-to-dsh/                 # Antigravity 侧标准 Plugin（v3.1.1）
 │  ├─ plugin.json
 │  └─ skills/dsh-supervisor/
 │     ├─ SKILL.md
@@ -66,7 +66,7 @@ anti-to-dsh/
 └─ README.md
 
 # 构建产物不进仓库（见 .gitignore），只作为 GitHub Releases 附件分发：
-#   dist/anti-to-dsh-bridge-3.1.0.tgz
+#   dist/anti-to-dsh-bridge-3.1.1.tgz
 #   anti-to-dsh-plugin.zip
 ```
 
@@ -93,12 +93,12 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 | 附件 | 用途 |
 | --- | --- |
-| `anti-to-dsh-bridge-3.1.0.tgz` | DSH 侧标准 Bundle（离线安装，不联网） |
+| `anti-to-dsh-bridge-3.1.1.tgz` | DSH 侧标准 Bundle（离线安装，不联网） |
 | `anti-to-dsh-plugin.zip` | Antigravity 侧标准 Plugin |
 
 ```powershell
 # 1) DSH 侧：把 Bundle 装进 desktop profile
-dsh plugin --profile desktop add .\anti-to-dsh-bridge-3.1.0.tgz --offline
+dsh plugin --profile desktop add .\anti-to-dsh-bridge-3.1.1.tgz --offline
 #    也可以走图形界面：DSH 桌面版 -> 插件管理 -> 安装本地 Bundle -> 选中该 .tgz
 
 # 2) Antigravity 侧：解压到插件目录（确保最终目录名是 anti-to-dsh，内含 plugin.json）
@@ -289,6 +289,14 @@ DSH 侧刚执行过 `/anti rotate`，本地 token 文件已过期 → 重跑 `st
 
 ## 9. 版本历史
 
+- **v3.1.1** — **修复** `v3.1.0` 仅导出宿主 `Config` Schema 且未带 `.volatile()` 导致在 DSH `0.3.0-rc.2`
+  插件管理详情页不显示可视化配置表单的问题：补齐 `Config` 字段 `.volatile()` 与热更新监听
+  （`mode` / `allowedWorkspaces` / `auditLog` 保存即刻生效，`/health` 新增 `capabilities.settingsForm` 自检）；
+  新增零构建浏览器半侧 `lib/client.js`（`dsh.client` + `plugins.bundle.config` / `plugins.row.config`），
+  在「插件管理 → `anti-to-dsh-bridge` 详情页」直接渲染闸门模式、工作区白名单、审计开关、监听地址/端口、
+  Token 轮换卡片；宿主通过 `webServer` 新增同源/本机限定的内置设置路由
+  `GET/POST /api/anti-to-dsh-bridge/config` 与 `POST /api/anti-to-dsh-bridge/rotate-token`，
+  并修复聊天框 `/anti` 切换后在设置卡片切回默认模式的状态同步边界。
 - **v3.1.0** — 插件导出 `Config` Schema（可视化配置表单）；新增会话级思考强度/模型切换
   `POST /sessions/:id/model`（默认仅当前会话生效，`saveDefault` 才写全局）；`POST /sessions` 支持
   `reasoningEffort`；人机并发礼让（运行中默认 `409 bridge/session-busy`，`--steer`/`--queue` 放行）；

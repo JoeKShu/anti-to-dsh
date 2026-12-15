@@ -1,4 +1,4 @@
-# anti-to-dsh-bridge — standard DSH bundle patch (v3.1.0)
+# anti-to-dsh-bridge — standard DSH bundle patch (v3.1.1)
 #
 # Mounts the loopback bridge next to the running Desktop/Web profile.
 # `mode: full` allows every write route; switch it at runtime with the native

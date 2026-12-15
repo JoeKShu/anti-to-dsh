@@ -1,11 +1,12 @@
 {
   "name": "anti-to-dsh-bridge",
-  "version": "3.1.0",
+  "version": "3.1.1",
   "description": "Loopback HTTP/SSE bridge bundle that lets Antigravity orchestrate, supervise, steer and review DeepSeek Harness Desktop sessions in real time, with a three-state circuit breaker, workspace allow-list, audit log and a native /anti slash command.",
   "type": "module",
   "main": "./lib/index.js",
   "exports": {
     ".": "./lib/index.js",
+    "./client": "./lib/client.js",
     "./package.json": "./package.json"
   },
   "files": [
@@ -28,6 +29,12 @@
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ],
+      "platform": "web"
+    },
     "compatibility": {
       "dsh": ">=0.2.2-rc.1 <0.4.0-0",
       "profiles": [
@@ -42,10 +49,18 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/schemastery": ">=3.18.4 <4"
+    "@deepseek-ai/dsh-client-ui-plugin-manager": "^0.2.0-rc.1 || ^0.3.0-0",
+    "@deepseek-ai/schemastery": ">=3.18.4 <4",
+    "react": "^18.2.0"
   },
   "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-client-ui-plugin-manager": {
+      "optional": true
+    },
     "@deepseek-ai/schemastery": {
+      "optional": true
+    },
+    "react": {
       "optional": true
     }
   },

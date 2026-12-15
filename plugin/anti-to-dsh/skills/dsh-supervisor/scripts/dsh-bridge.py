@@ -32,7 +32,7 @@ import urllib.request
 from pathlib import Path
 
 DSH_HOME = Path(os.environ.get("DSH_HOME") or (Path.home() / ".dsh"))
-CLI_VERSION = "3.1.0"
+CLI_VERSION = "3.1.1"
 DEFAULT_URL = os.environ.get("DSH_BRIDGE_URL", "http://127.0.0.1:3089").rstrip("/")
 TOKEN_FILE = Path(os.environ.get("DSH_BRIDGE_TOKEN_FILE") or (DSH_HOME / ".anti-to-dsh-token"))
 EFFORT_CHOICES = ["off", "low", "medium", "high", "max"]
