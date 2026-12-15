@@ -12,18 +12,18 @@ description: >-
   to `dsh headless`.
 ---
 
-# Supervising DeepSeek Harness (DSH) — Plugin v3.0.0
+# Supervising DeepSeek Harness (DSH) — Plugin v3.1.0
 
 Antigravity acts as the **orchestrator, supervisor, and independent reviewer**,
-while local DeepSeek Harness (`dsh` v0.2.2+ / verified on 0.2.2-rc.5) acts as the
-**executor**.
+while local DeepSeek Harness (`dsh` v0.2.2+ / verified on 0.2.2-rc.5, 0.3.0-rc.1,
+0.3.0-rc.2) acts as the **executor**.
 
 通信链路是**双向标准插件**：
 
 ```
-Antigravity ── 标准 Plugin: anti-to-dsh v3.0.0 (含内嵌 dsh-bridge) ──┐
+Antigravity ── 标准 Plugin: anti-to-dsh v3.1.0 (含内嵌 dsh-bridge) ──┐
                                                                   │ HTTP 127.0.0.1:3089
-DSH 桌面版 ── 标准 Bundle: anti-to-dsh-bridge v3.0.0 (Cordis patch) ─┘
+DSH 桌面版 ── 标准 Bundle: anti-to-dsh-bridge v3.1.0 (Cordis patch) ─┘
 ```
 
 > **Windows / Sandbox Note**: Both the bridge CLI (connecting to
@@ -70,6 +70,54 @@ Interpret the output **before** dispatching anything:
 
 ---
 
+## 2.5 任务分工与监督红线（v3.1.0）
+
+### 任务分工红线
+- **Antigravity 直接自己做，不要派给 DSH**：1~3 步简单操作、工作区外删文件、查少量日志。
+- **派给 DSH**：大批量写代码、长文档、跨文件重构。
+
+### 按复杂度选 `--effort`
+| 任务类型 | 推荐 `--effort` |
+| --- | --- |
+| 文档 / 配置 / 小改动 | `low`（默认） |
+| 常规功能开发 | `medium` |
+| 复杂架构 / 疑难 Bug | `high` |
+| 关闭思考 / 极限推理 | `off` / `max` |
+
+### 默认监督参数（省 70%+ 上下文 Token）
+`watch`、`send --watch`、`run` 默认使用：
+```powershell
+--summary --max-errors 2 --max-tools 25
+```
+- `--summary` 将完整 NDJSON 事件流写入日志文件并在开头打印路径，stdout 只保留高信噪比摘要。
+- 出现 `SANDBOX_PREPARATION_FAILED` 或连续 2 次工具报错时，立即打印 `⚠️ [早退告警]` 并以退出码 `2` 早退；
+  单轮工具调用超过 25 次时以退出码 `3` 早退。收到告警后立即用 `--steer` 介入，不要放任空转。
+
+### 治「上来就开干」与 Git 保护点
+- 复杂任务先让 DSH 用 `/plan` 或 `--permission read-only` 过方案，审过方案后再切 `workspace-write` 开写。
+- 派发前先检查 `git status`；若工作区已有未提交改动，必须在任务简报中明确**白名单文件边界**，禁止改动无关文件。
+
+### 一任务一新会话 & `/compact`
+- 每个独立任务开一个干净的新会话，避免历史上下文污染与 Token 膨胀。
+- 单个会话超过 4~5 轮后主动执行 `& $Bridge cmd <sid> /compact`，或直接换新会话继续。
+
+### 省 Token 审校法
+- 有 Git 仓库时，默认**只审 `git diff` + 亲自运行自动校验/测试**。
+- 只有 diff 出现疑点时再读取相关局部代码，不盲目全量重读文件。
+
+### 并发防插队与 `question-required`
+- 默认 `send`/`run` 为 `queue` 模式：若会话正在运行（可能是用户在桌面版亲自操作），服务端返回
+  `HTTP 409 · bridge/session-busy`。
+  - 中途纠偏：改用 `--steer`（无损打断并转向）。
+  - 强制排队：追加 `--queue`（向服务端传 `allowBusy: true`）。
+  - 否则先 `state <sid>` 查看运行状态，等本轮结束后再发送。
+- Agent 调用 `ask_user_question` 时，事件流会额外推送 `bridge/question`；CLI 会打印问题标题、正文与编号选项。
+  `--summary` 且 `exitOnIdle` 时会以 `reason=question-required` 结束流。
+  - 处理：把问题与选项完整转告用户，请用户在 DSH 桌面版回答；回答后再继续 `watch` 或 `send --steer`。
+    不要替用户猜测答案。
+
+---
+
 ## 3. Strict Circuit-Breaker Rules — **No Silent Fallback to `headless`**
 
 > 默认**禁止**在桥接异常时自动降级到 `dsh headless`。DSH 侧的三态闸门和白名单是
@@ -81,6 +129,7 @@ Interpret the output **before** dispatching anything:
 | `HTTP 423 · bridge/paused` | 停止一切写操作，汇报「DSH 侧处于 paused」，请用户执行 `/anti resume` | 重试、换端点、改 token、降级 headless |
 | `HTTP 403 · bridge/read-only` | 停止写操作，汇报「DSH 侧只读」，请用户执行 `/anti full` | 反复试探写接口、降级 headless |
 | `HTTP 403 · bridge/workspace-denied` | 停止，汇报被拒 `cwd` 与当前白名单，请用户确认 `allowedWorkspaces` | 换 `sessionId`/`cwd` 反复试探白名单边界 |
+| `HTTP 409 · bridge/session-busy` | 会话正在运行（可能是用户亲自操作）：改用 `--steer` 纠偏，或加 `--queue` 强制排队，或先 `state` 等本轮结束 | 未确认状态就反复重试、强行插队 |
 | `HTTP 401 · unauthorized` | 汇报 token 不一致（多为 DSH 侧刚 `/anti rotate`），请用户重新 `rotate` 对齐 | 手工猜 token、复用旧 token |
 | `HTTP 503 · bridge/disposed` | 等桌面版重启 / 插件重载完成后重试 | 立刻改走 headless |
 
@@ -98,8 +147,9 @@ Never treat DSH's final message as proof of completion. Follow this 4-stage loop
    can isolate DSH's exact changes later.
 2. Create a session inside DSH Desktop (appears immediately in the sidebar):
    ```powershell
-   & $Bridge new -C "<workspace_path>" --title "<short task title>" --permission workspace-write
+   & $Bridge new -C "<workspace_path>" --title "<short task title>" --permission workspace-write --effort low
    # Use --permission read-only for exploration/planning before editing files.
+   # --effort: low for docs/config/small edits, medium for normal features, high for complex architecture/bugs.
    ```
    Record the full `sessionId`. If the target directory is outside
    `allowedWorkspaces` you will get 403 `bridge/workspace-denied` — report it, do
@@ -108,9 +158,9 @@ Never treat DSH's final message as proof of completion. Follow this 4-stage loop
    ```powershell
    @'
    <Clear task brief: goal, target files, constraints, and acceptance criteria>
-   '@ | & $Bridge send <sessionId> - --tag dispatch --watch
+   '@ | & $Bridge send <sessionId> - --tag dispatch --watch --summary --max-errors 2 --max-tools 25
    ```
-   *(Or one-shot: `& $Bridge run -C "<workspace_path>" --title "<title>" --permission workspace-write -`.)*
+   *(Or one-shot: `& $Bridge run -C "<workspace_path>" --title "<title>" --permission workspace-write --effort low --summary --max-errors 2 --max-tools 25 -`.)*
    For long tasks, background it with `NotificationTimeoutSeconds` (e.g. `60`).
 
 ### Stage 2 — Real-Time Supervision & Live Mid-Flight Steering
@@ -119,7 +169,12 @@ Never treat DSH's final message as proof of completion. Follow this 4-stage loop
 2. **If DSH pauses for approval (`approval-required` / `pendingInput`)**:
    - Inspect the requested tool/command from the stream or `log`.
    - Tell the user so they can approve/reject in the DSH Desktop UI themselves.
-3. **Live steer / correct mid-flight** (no process kill needed):
+3. **If Agent asks a question (`bridge/question` / `reason=question-required`)**:
+   - Render the question title, body and numbered options for the user, and tell the user to answer in DSH Desktop.
+   - Continue with `watch` or `send --steer` only after the user answers.
+4. **Live steer / correct mid-flight** (no process kill needed):
+   - On `HTTP 409 · bridge/session-busy`: the session is busy (possibly the user is operating in Desktop).
+     Use `--steer` for correction, `--queue` to force queueing, or wait for the current turn to end.
    ```powershell
    @'
    停止当前方向。纠偏要求：<具体修正方向与边界>。请基于当前工作区继续。
@@ -131,8 +186,8 @@ Never treat DSH's final message as proof of completion. Follow this 4-stage loop
 When the turn ends (`bridge/done`):
 1. Read DSH's final output (and `& $Bridge log <sessionId> -n 15` if needed).
 2. **Verify in the workspace yourself**:
-   - `git status` + `git diff` (or `read_file`) for every claimed change.
-   - Run the build / linter / test suite yourself.
+   - 省 Token 审校法：有 Git 仓库时默认只审 `git status --short` + `git diff`，并亲自运行 build / linter / test suite。
+   - 只有 diff 出现疑点时再读取相关局部代码，不盲目全量重读文件。
    - Check for regressions, stray debug files, unmet acceptance criteria.
 
 ### Stage 4 — Iterative Fix Loop & Final Report
@@ -172,17 +227,23 @@ When the turn ends (`bridge/done`):
 ```powershell
 & $Bridge status                                            # 桥接健康 + 闸门模式 + 白名单 + 最近请求
 & $Bridge sessions [--cwd "<dir>"] [-a]                     # 列出会话（白名单生效时自动过滤）
-& $Bridge new -C "<dir>" [--title "..."] [--permission read-only|workspace-write]
-& $Bridge send <sid> "<text>" [--steer] [--tag dispatch|steer|review|takeover|none] [--watch]
-& $Bridge run -C "<dir>" [--sid <sid>] [--title "..."] [--permission ...] "<text>"
-& $Bridge watch <sid> [--exit-on-idle] [-v]                 # 实时事件流
+& $Bridge new -C "<dir>" [--title "..."] [--permission read-only|workspace-write] [--effort low|medium|high]
+& $Bridge send <sid> "<text>" [--steer] [--effort ...] [--queue] [--tag ...] [--watch] [--summary --max-errors 2 --max-tools 25]
+& $Bridge run -C "<dir>" [--sid <sid>] [--title "..."] [--permission ...] [--effort ...] [--queue] [--summary --max-errors 2 --max-tools 25] "<text>"
+& $Bridge watch <sid> [--exit-on-idle] [--summary --max-errors 2 --max-tools 25] [-v]
+& $Bridge model <sid> [--effort off|low|medium|high|max] [--provider ...] [--model ...] [--save-default]
 & $Bridge state <sid>                                       # running / pendingInput
 & $Bridge log <sid> [-n 30] [-v]                            # 历史记录
 & $Bridge cmd <sid> /permission <read-only|workspace-write>
 & $Bridge cmd <sid> /plan [off]
+& $Bridge cmd <sid> /compact
 & $Bridge rename <sid> "<new title>"
 & $Bridge cancel <sid>                                      # 干净中止当前 turn
 ```
+
+> 监督默认参数：`--summary --max-errors 2 --max-tools 25`。早退退出码：`2` = 连续工具报错或
+> `SANDBOX_PREPARATION_FAILED`，`3` = 单轮工具调用次数超限。
+> `--effort` 取值 `off|low|medium|high|max`；`model` 默认只改当前会话，只有 `--save-default` 才写桌面版全局默认。
 
 ### DSH-side `/anti` gate console (user types this **inside DSH**)
 
@@ -240,3 +301,15 @@ State clearly in the final report that the run bypassed the DSH gate.
   action, summary). Assume your actions are recorded.
 - **Always verify independently**: `git diff` + actual test/build execution by
   Antigravity is mandatory before declaring success.
+- **Do simple work yourself**: 1~3 step operations, deleting files outside the workspace,
+  and checking a few log lines stay in Antigravity — do not dispatch them to DSH.
+- **Pick `--effort` by complexity**: `low` for docs/config/small edits, `medium` for normal
+  features, `high` for complex architecture or hard bugs.
+- **Default supervision flags**: `--summary --max-errors 2 --max-tools 25`; act on
+  `⚠️ [早退告警]` immediately with `--steer`.
+- **Plan first for complex work**: use `/plan` or `--permission read-only` before editing;
+  check `git status` and define an explicit file whitelist when the tree is already dirty.
+- **One task, one fresh session**: open a clean session per independent task; after 4~5 rounds
+  run `/compact` or switch to a new session.
+- **Audit by diff, not by re-reading**: with Git, review `git diff` + run tests/build; only read
+  local code when the diff is suspicious.

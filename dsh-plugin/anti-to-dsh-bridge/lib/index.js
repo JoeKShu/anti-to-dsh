@@ -3,12 +3,21 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import z from "@deepseek-ai/schemastery";
 
 export const name = "anti-to-dsh-bridge";
 export const inject = ["sessionController", "workspaceController"];
 
 export const PLUGIN_ID = "anti-to-dsh-bridge";
-export const PLUGIN_VERSION = "3.0.0";
+export const PLUGIN_VERSION = "3.1.0";
+
+export const Config = z.object({
+  host: z.string().default("127.0.0.1").description("监听地址（强烈建议仅保留 127.0.0.1）"),
+  port: z.natural().min(1024).max(65535).default(3089).description("本地桥接端口"),
+  mode: z.union(["full", "readonly", "paused"]).default("full").description("默认闸门模式：full(全权) / readonly(只读) / paused(熔断)"),
+  allowedWorkspaces: z.array(z.string()).default([]).description("允许 Antigravity 访问的工作区绝对路径白名单，空数组表示不限制"),
+  auditLog: z.boolean().default(true).description("是否记录操作审计日志到 ~/.dsh/anti-to-dsh-audit.jsonl"),
+});
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 3089;
@@ -160,6 +169,29 @@ function writeControlState(file, state) {
   }
 }
 
+function parseQuestionsArg(args) {
+  let parsed = args;
+  if (typeof parsed === "string") {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return null;
+    }
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const questions = parsed.questions ?? parsed.arguments?.questions;
+  return Array.isArray(questions) ? questions : null;
+}
+
+function pendingHasQuestion(pending) {
+  if (!pending) return false;
+  try {
+    return JSON.stringify(pending).toLowerCase().includes("question");
+  } catch {
+    return false;
+  }
+}
+
 function summarizeEvent(rawEv) {
   const ev = unwrapRecord(rawEv);
   if (!ev || typeof ev !== "object") return ev;
@@ -190,14 +222,20 @@ function summarizeEvent(rawEv) {
         .filter((b) => b && b.type === "reasoning")
         .map((b) => b.text ?? b.summary ?? "")
         .join("");
-      if (d.message?.usage) out.usage = d.message.usage;
+      const usage = d.usage ?? d.message?.usage;
+      if (usage) out.usage = usage;
       break;
     }
-    case "tool/call":
+    case "tool/call": {
       out.callId = d.callId;
       out.name = d.name;
       out.arguments = d.arguments;
+      if (d.name === "ask_user_question") {
+        const questions = parseQuestionsArg(d.arguments);
+        if (questions) out.questions = questions;
+      }
       break;
+    }
     case "tool/result":
       out.callId = d.callId;
       out.name = d.name;
@@ -473,6 +511,117 @@ export function apply(ctx, config = {}) {
     return outcome;
   }
 
+  /* ---------------- session model / reasoning effort ---------------- */
+
+  async function resolveSessionAgent(sessionId) {
+    const resolved = await ctx.sessionController.resolveAgent(sessionId);
+    if (!resolved || (typeof resolved === "object" && "error" in resolved && resolved.error)) {
+      throw resolved?.error || new Error(`cannot resolve agent for session "${sessionId}"`);
+    }
+    return resolved.agent ?? resolved;
+  }
+
+  async function readCurrentModelSelection(agent, sessionId, signal) {
+    let provider = null;
+    let model = null;
+    let reasoningEffort;
+    try {
+      const current = await agent?.model?.current?.();
+      if (current && typeof current === "object") {
+        provider = current.provider ?? provider;
+        model = current.model ?? model;
+        if (current.reasoningEffort !== undefined) reasoningEffort = current.reasoningEffort;
+      }
+    } catch {
+      // ignore and fall through to defaults
+    }
+    if (!provider || !model) {
+      try {
+        const defSvc = ctx.get?.("agentDefaultModel") ?? ctx.agentDefaultModel;
+        const def = await (defSvc?.currentSelection?.() ?? defSvc?.getSelection?.());
+        if (def && typeof def === "object") {
+          provider = provider ?? def.provider ?? null;
+          model = model ?? def.model ?? null;
+          if (reasoningEffort === undefined && def.reasoningEffort !== undefined) {
+            reasoningEffort = def.reasoningEffort;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (!provider || !model) {
+      try {
+        const listed = await ctx.sessionController.list({}, signal ?? new AbortController().signal);
+        const item = (listed?.items ?? []).find((s) => String(s.sessionId) === String(sessionId));
+        const sel = item?.projections?.values?.modelSelection;
+        const picked = sel?.next ?? sel?.lastUsed ?? sel;
+        if (picked && typeof picked === "object") {
+          provider = provider ?? picked.provider ?? null;
+          model = model ?? picked.model ?? null;
+          if (reasoningEffort === undefined && picked.reasoningEffort !== undefined) {
+            reasoningEffort = picked.reasoningEffort;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return { provider, model, reasoningEffort };
+  }
+
+  async function setSessionModel(sessionId, body, signal) {
+    const reasoningEffort = body.reasoningEffort;
+    let provider = typeof body.provider === "string" ? body.provider.trim() : "";
+    let model = typeof body.model === "string" ? body.model.trim() : "";
+    if (reasoningEffort === undefined && !provider && !model) {
+      throw Object.assign(new Error("reasoningEffort or provider+model is required"), {
+        statusCode: 400,
+        code: "bad-request",
+      });
+    }
+    if ((provider && !model) || (!provider && model)) {
+      throw Object.assign(new Error("provider and model must be provided together"), {
+        statusCode: 400,
+        code: "bad-request",
+      });
+    }
+    const agent = await resolveSessionAgent(sessionId);
+    if (!provider || !model) {
+      const current = await readCurrentModelSelection(agent, sessionId, signal);
+      if (!provider) provider = current.provider || "";
+      if (!model) model = current.model || "";
+    }
+    if (!provider || !model) {
+      throw Object.assign(new Error("cannot resolve current provider/model for this session"), {
+        statusCode: 400,
+        code: "bad-request",
+      });
+    }
+    const selected = {
+      provider,
+      model,
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+    };
+    const llm = ctx.get?.("llm");
+    if (typeof llm?.resolveCallConfig === "function") {
+      await llm.resolveCallConfig(selected);
+    }
+    if (!agent?.model || typeof agent.model.select !== "function") {
+      throw Object.assign(new Error("agent.model.select is unavailable"), { statusCode: 501 });
+    }
+    const result = await agent.model.select(selected);
+    let savedDefault = false;
+    if (body.saveDefault === true) {
+      const defaultModel = ctx.get?.("agentDefaultModel");
+      if (typeof defaultModel?.saveSelection === "function") {
+        await defaultModel.saveSelection(selected);
+        savedDefault = true;
+      }
+    }
+    return { selected, result: result ?? null, savedDefault };
+  }
+
   /* ---------------- /anti slash command ---------------- */
 
   function statusText() {
@@ -552,6 +701,43 @@ export function apply(ctx, config = {}) {
 
   /* ---------------- HTTP server ---------------- */
 
+  let cachedHostVersion;
+  function detectHostVersion() {
+    if (cachedHostVersion !== undefined) return cachedHostVersion;
+    try {
+      const runtimeVer = ctx.get?.("runtime")?.version;
+      if (typeof runtimeVer === "string" && runtimeVer.trim()) {
+        cachedHostVersion = runtimeVer.trim();
+        return cachedHostVersion;
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      const entries = ctx.get?.("pluginPackages")?.resolution?.entries;
+      if (Array.isArray(entries)) {
+        const boot = entries.find(
+          (e) => e && e.scope === "installation" && e.name === "@deepseek-ai/dsh-app-boot",
+        );
+        if (boot?.version) {
+          cachedHostVersion = String(boot.version);
+          return cachedHostVersion;
+        }
+        if (boot?.packageDir) {
+          const pkg = JSON.parse(fs.readFileSync(path.join(boot.packageDir, "package.json"), "utf8"));
+          if (pkg?.version) {
+            cachedHostVersion = String(pkg.version);
+            return cachedHostVersion;
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    cachedHostVersion = process.env.DSH_CLIENT_VERSION || null;
+    return cachedHostVersion;
+  }
+
   async function healthPayload() {
     let items = [];
     try {
@@ -564,6 +750,7 @@ export function apply(ctx, config = {}) {
       ok: true,
       plugin: PLUGIN_ID,
       version: PLUGIN_VERSION,
+      hostVersion: detectHostVersion(),
       host,
       port,
       pid: process.pid,
@@ -585,6 +772,10 @@ export function apply(ctx, config = {}) {
         workspaceController: Boolean(ctx.workspaceController),
         commands: Boolean(ctx.get?.("commands") ?? ctx.commands),
         permissionPresets: Boolean(ctx.get?.("permissionPresets") ?? ctx.permissionPresets),
+        selectModel: Boolean(ctx.sessionController?.selectModel),
+        workspaceCreate: Boolean(ctx.workspaceController?.create),
+        commandsExecute: Boolean((ctx.get?.("commands") ?? ctx.commands)?.execute),
+        configSchema: true,
         modes: MODES,
       },
     };
@@ -753,6 +944,10 @@ export function apply(ctx, config = {}) {
         if (body.permission) {
           permissionResult = await runSlashCommand(sessionId, `/permission ${body.permission}`, ac.signal);
         }
+        let modelResult = null;
+        if (body.reasoningEffort !== undefined) {
+          modelResult = await setSessionModel(sessionId, { reasoningEffort: body.reasoningEffort }, ac.signal);
+        }
         return sendJson(res, 200, {
           ok: true,
           sessionId,
@@ -760,6 +955,7 @@ export function apply(ctx, config = {}) {
           cwd,
           agentPreset: created.agentPreset || null,
           permission: permissionResult,
+          ...(modelResult ? { model: modelResult } : {}),
         });
       }
 
@@ -795,6 +991,17 @@ export function apply(ctx, config = {}) {
           });
         }
 
+        // POST /sessions/:id/model — session-scoped reasoning effort / model switch
+        if (method === "POST" && action === "model") {
+          const body = await readJsonBody(req);
+          auditEntry.action = "session:model";
+          auditEntry.summary = clampSummary(
+            `model: ${body.provider || ""}/${body.model || ""} effort=${body.reasoningEffort ?? ""} saveDefault=${body.saveDefault === true}`,
+          );
+          const modelResult = await setSessionModel(sessionId, body, ac.signal);
+          return sendJson(res, 200, { ok: true, sessionId, ...modelResult });
+        }
+
         // POST /sessions/:id/prompt
         if (method === "POST" && action === "prompt") {
           const body = await readJsonBody(req);
@@ -806,6 +1013,18 @@ export function apply(ctx, config = {}) {
           const requestId = body.requestId || crypto.randomUUID();
           auditEntry.summary = clampSummary(`${promptMode}: ${text}`);
           const beforeState = await ctx.sessionController.state({ sessionId }, ac.signal).catch(() => null);
+          if (promptMode === "queue" && !body.allowBusy && beforeState?.running === true) {
+            auditEntry.action = "prompt:busy";
+            auditEntry.summary = clampSummary(`busy-rejected: ${text}`);
+            return sendJson(res, 409, {
+              ok: false,
+              error: {
+                code: "bridge/session-busy",
+                message:
+                  "会话当前正在运行中（可能是用户在桌面版亲自操作）。如需中途纠偏请用 --steer，如需强制排队请传 --queue。",
+              },
+            });
+          }
           const result = await ctx.sessionController.prompt(
             {
               sessionId,
@@ -933,16 +1152,12 @@ export function apply(ctx, config = {}) {
             if (!res.writableEnded) res.write(JSON.stringify(obj) + "\n");
           };
 
-          const finish = (reason) => {
-            if (!ac.signal.aborted) ac.abort();
-            writeLine({ type: "bridge/done", sessionId, reason });
-            if (!res.writableEnded) res.end();
-          };
-
           const emittedSeqs = new Set();
           let sawRunning = false;
           let sawTurnEnd = false;
           let idleTimer = null;
+          let finished = false;
+          let replaying = false;
 
           // Keep-alive heartbeat so intermediaries/clients don't drop long streams
           const heartbeat = setInterval(() => {
@@ -951,16 +1166,29 @@ export function apply(ctx, config = {}) {
 
           const cleanup = () => {
             clearInterval(heartbeat);
-            if (idleTimer) clearTimeout(idleTimer);
+            if (idleTimer) {
+              clearTimeout(idleTimer);
+              idleTimer = null;
+            }
             disposeSessionEv?.();
             disposeStatus?.();
             disposeError?.();
             streamResponses.delete(res);
           };
 
+          const finish = (reason) => {
+            if (finished) return;
+            finished = true;
+            cleanup();
+            if (!ac.signal.aborted) ac.abort();
+            writeLine({ type: "bridge/done", sessionId, reason });
+            if (!res.writableEnded) res.end();
+          };
+
           res.on("close", cleanup);
 
-          const emitSessionEvent = (rawEvent) => {
+          const emitSessionEvent = (rawEvent, replayAnsweredSet = null) => {
+            if (finished || res.writableEnded) return;
             const event = unwrapRecord(rawEvent);
             if (!event) return;
             if (typeof event.seq === "number") {
@@ -973,24 +1201,49 @@ export function apply(ctx, config = {}) {
             }
             const summary = summarizeEvent(event);
             writeLine({ type: "session/event", sessionId, event: summary });
+            if (event.type === "tool/call" && event.data?.name === "ask_user_question") {
+              const callId = event.data?.callId;
+              const alreadyAnswered = Boolean(replayAnsweredSet && callId && replayAnsweredSet.has(String(callId)));
+              if (!alreadyAnswered) {
+                const parsedQuestions = parseQuestionsArg(event.data?.arguments);
+                if (parsedQuestions) {
+                  writeLine({
+                    type: "bridge/question",
+                    sessionId,
+                    callId,
+                    questions: parsedQuestions,
+                  });
+                  if (exitOnIdle && !replaying) {
+                    finish("question-required");
+                    return;
+                  }
+                }
+              }
+            }
+            if (exitOnIdle && !replaying && pendingHasQuestion(getPendingInputs(ctx, sessionId))) {
+              finish("question-required");
+              return;
+            }
             if (event.type === "turn/start") sawRunning = true;
             if (event.type === "turn/end") sawTurnEnd = true;
-            if (exitOnIdle && event.type === "turn/end") {
+            if (exitOnIdle && !replaying && event.type === "turn/end") {
               idleTimer = setTimeout(async () => {
+                if (finished) return;
                 try {
                   const st = await ctx.sessionController.state({ sessionId }, new AbortController().signal);
+                  if (exitOnIdle && pendingHasQuestion(st?.pendingInput)) {
+                    finish("question-required");
+                    return;
+                  }
                   if (!st.running && (!st.queue || st.queue.length === 0)) {
-                    cleanup();
                     finish(event.data?.reason?.kind || "completed");
                   }
                 } catch {
-                  cleanup();
                   finish(event.data?.reason?.kind || "completed");
                 }
               }, 600);
             }
-            if (exitOnIdle && event.type === "approval/asked") {
-              cleanup();
+            if (exitOnIdle && !replaying && event.type === "approval/asked") {
               finish("approval-required");
             }
           };
@@ -1002,20 +1255,23 @@ export function apply(ctx, config = {}) {
           });
 
           disposeStatus = ctx.on("agent/status", ({ agent, status }) => {
-            if (!agent || agent.id !== sessionId) return;
+            if (finished || !agent || agent.id !== sessionId) return;
             writeLine({ type: "agent/status", sessionId, status });
             if (status === "running") sawRunning = true;
             if (exitOnIdle && sawRunning && status === "idle") {
               if (idleTimer) clearTimeout(idleTimer);
               idleTimer = setTimeout(async () => {
+                if (finished) return;
                 try {
                   const st = await ctx.sessionController.state({ sessionId }, new AbortController().signal);
+                  if (exitOnIdle && pendingHasQuestion(st?.pendingInput)) {
+                    finish("question-required");
+                    return;
+                  }
                   if (!st.running && (!st.queue || st.queue.length === 0)) {
-                    cleanup();
                     finish("idle");
                   }
                 } catch {
-                  cleanup();
                   finish("idle");
                 }
               }, 800);
@@ -1023,18 +1279,19 @@ export function apply(ctx, config = {}) {
           });
 
           disposeError = ctx.on("agent/error", ({ agent, error }) => {
-            if (!agent || agent.id !== sessionId) return;
+            if (finished || !agent || agent.id !== sessionId) return;
             writeLine({ type: "agent/error", sessionId, error: error?.message || String(error) });
           });
 
           // Emit initial state snapshot and replay any events already committed after `since`
           const initState = await ctx.sessionController.state({ sessionId }, ac.signal).catch(() => null);
+          const initialPending = getPendingInputs(ctx, sessionId);
           writeLine({
             type: "bridge/ready",
             sessionId,
             mode,
             state: initState,
-            pendingInputs: getPendingInputs(ctx, sessionId),
+            pendingInputs: initialPending,
           });
           if (initState?.running) sawRunning = true;
           if (since >= -1 && initState && typeof initState.cursor === "number" && initState.cursor > since) {
@@ -1044,24 +1301,40 @@ export function apply(ctx, config = {}) {
                 ac.signal,
               );
               const list = Array.isArray(page?.records) ? page.records : (page?.events ?? []);
-              for (const ev of list) {
-                emitSessionEvent(ev);
+              const answeredDuringReplay = new Set();
+              for (const rawEv of list) {
+                const ev = unwrapRecord(rawEv);
+                if (ev?.type === "tool/result" && ev.data?.callId) {
+                  answeredDuringReplay.add(String(ev.data.callId));
+                }
               }
+              replaying = true;
+              for (const ev of list) {
+                if (finished) break;
+                emitSessionEvent(ev, answeredDuringReplay);
+              }
+              replaying = false;
             } catch {
+              replaying = false;
               // ignore replay read error
             }
           }
-          if (exitOnIdle && initState?.pendingInput?.length > 0) {
-            cleanup();
+          if (
+            !finished &&
+            exitOnIdle &&
+            (pendingHasQuestion(initialPending) || pendingHasQuestion(initState?.pendingInput))
+          ) {
+            finish("question-required");
+          } else if (!finished && exitOnIdle && initState?.pendingInput?.length > 0) {
             finish("input-required");
           } else if (
+            !finished &&
             exitOnIdle &&
             sawTurnEnd &&
             initState &&
             !initState.running &&
             (!initState.queue || initState.queue.length === 0)
           ) {
-            cleanup();
             finish("completed");
           }
           return;

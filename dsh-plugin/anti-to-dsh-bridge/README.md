@@ -1,4 +1,4 @@
-# anti-to-dsh-bridge v3.0.0
+# anti-to-dsh-bridge v3.1.0
 
 把 DeepSeek Harness（DSH）桌面版/网页版变成一个可以被 **Google Antigravity** 实时指挥的"执行端"：
 Antigravity 通过本机回环 HTTP + NDJSON 事件流，直接在 **DSH 自己进程内** 新建会话、下发任务、
@@ -14,7 +14,9 @@ Antigravity 通过本机回环 HTTP + NDJSON 事件流，直接在 **DSH 自己�
 | 本机回环服务 | 默认 `http://127.0.0.1:3089`，仅绑定回环地址，强制 `Authorization: Bearer <token>` |
 | 会话接管 | `GET /sessions`、`GET /sessions/:id/state`、`GET /sessions/:id/events` |
 | 实时事件流 | `GET /sessions/:id/stream`（NDJSON，15s 心跳，可 `exitOnIdle=1` 自动收尾） |
-| 下发与纠偏 | `POST /sessions`、`POST /sessions/:id/prompt`（`mode: queue\|steer`） |
+| 下发与纠偏 | `POST /sessions`、`POST /sessions/:id/prompt`（`mode: queue\|steer`；运行中默认 `409 bridge/session-busy`，`--steer` 或 `allowBusy` 放行） |
+| 思考强度/模型 | `POST /sessions/:id/model`（会话级 `reasoningEffort` 与 provider/model 切换，默认仅当前会话生效） |
+| Agent 提问 | `ask_user_question` 实时推送 `bridge/question`（问题、正文、选项），`exitOnIdle` 以 `question-required` 收尾 |
 | 会话管理 | `POST /sessions/:id/rename`、`/command`、`/cancel`、`/wait` |
 
 ## `/anti` 斜杠命令（在 DSH 聊天框里直接用）
@@ -44,6 +46,8 @@ Antigravity 通过本机回环 HTTP + NDJSON 事件流，直接在 **DSH 自己�
         auditLog: true               # 追加 ~/.dsh/anti-to-dsh-audit.jsonl
 ```
 
+> v3.1.0 起插件导出 `Config` Schema（`@deepseek-ai/schemastery` 可选 peer），DSH 插件管理页会直接渲染上述配置项的可视化表单。
+
 ## 安全边界
 
 - 服务**只**监听回环地址，不接受外部网络连接；所有请求都要带 `~/.dsh/.anti-to-dsh-token` 里的 Bearer token。
@@ -61,10 +65,17 @@ Antigravity 通过本机回环 HTTP + NDJSON 事件流，直接在 **DSH 自己�
 curl -H "Authorization: Bearer $(cat ~/.dsh/.anti-to-dsh-token)" http://127.0.0.1:3089/health
 ```
 
-返回 `plugin: "anti-to-dsh-bridge"`、`version`、`mode`、`allowedWorkspaces`、`lastRequestAt`、`sessionsCount`、
-`pendingInputs`、`capabilities` 等字段。`/health` 不受三态闸门影响，因此熔断状态下仍可探活。
+返回 `plugin: "anti-to-dsh-bridge"`、`version`、`hostVersion`、`mode`、`allowedWorkspaces`、`lastRequestAt`、`sessionsCount`、
+`pendingInputs`、`capabilities`（含 `selectModel` / `workspaceCreate` / `commandsExecute` / `configSchema`）等字段。
+`/health` 不受三态闸门影响，因此熔断状态下仍可探活。
 
 ## 版本
 
+- 3.1.0 — 导出 `Config` Schema 支持插件管理页可视化配置；新增会话级 `POST /sessions/:id/model`
+  （思考强度/模型切换，默认仅当前会话生效）；`POST /sessions` 支持 `reasoningEffort`；人机并发礼让
+  （运行中默认 `409 bridge/session-busy`）；实时捕获 `ask_user_question` 并推送 `bridge/question` /
+  `question-required`；`/health` 增加 `hostVersion` 与细化 `capabilities`；兼容 DSH
+  `0.3.0-rc.1` / `0.3.0-rc.2`。
+- 3.0.0 — 标准 Bundle 化、三态闸门、`/anti`、工作区白名单、审计日志、瞬断清理。
 - 2.0.0 — 标准 Bundle 化；新增三态闸门、`/anti` 命令、工作区白名单、审计日志、瞬断清理。
 - 1.0.x — 初版 Cordis 插件（仅 `/health` + 会话读写 + 事件流）。

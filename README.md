@@ -3,8 +3,8 @@
 让 **Antigravity** 直接指挥、实时监督、中途纠偏、并独立审核正在运行的
 **DeepSeek Harness 桌面版（DSH）** —— 而不是把它当成一个黑盒命令行。
 
-> 当前版本：**v3.0.0**（DSH 侧 Bundle `anti-to-dsh-bridge` **v3.0.0** + Antigravity 侧 Plugin `anti-to-dsh` **v3.0.0**）
-> 已验证运行时：DSH **0.3.0-rc.1**（Bundle 声明的兼容范围 `>=0.2.2-rc.1 <0.4.0-0`）
+> 当前版本：**v3.1.0**（DSH 侧 Bundle `anti-to-dsh-bridge` **v3.1.0** + Antigravity 侧 Plugin `anti-to-dsh` **v3.1.0**）
+> 已验证运行时：DSH **0.3.0-rc.1 / 0.3.0-rc.2**（Bundle 声明的兼容范围 `>=0.2.2-rc.1 <0.4.0-0`）
 > 许可证：MIT
 
 ---
@@ -28,7 +28,7 @@
 │ Antigravity            │                    │ DeepSeek Harness 桌面版       │
 │                        │                    │                              │
 │ 标准 Plugin            │  HTTP 127.0.0.1    │ 标准 Bundle                  │
-│ anti-to-dsh v3.0.0     │   Bearer Token     │ anti-to-dsh-bridge v3.0.0    │
+│ anti-to-dsh v3.1.0     │   Bearer Token     │ anti-to-dsh-bridge v3.1.0    │
 │  ├─ SKILL.md           │ ─────────────────► │  ├─ cordis.patch.yml         │
 │  └─ scripts/           │                    │  ├─ lib/index.js (纯 Node)   │
 │      dsh-bridge.cmd ───┘                    │  └─ /anti 聊天框命令         │
@@ -47,12 +47,12 @@
 
 ```
 anti-to-dsh/
-├─ dsh-plugin/anti-to-dsh-bridge/      # DSH 侧标准 Bundle（v3.0.0）
+├─ dsh-plugin/anti-to-dsh-bridge/      # DSH 侧标准 Bundle（v3.1.0）
 │  ├─ package.json                     #   含 dsh.bundle.patch + dsh.compatibility
 │  ├─ cordis.patch.yml                 #   - insert: 标准挂载片段
 │  ├─ README.md                        #   插件管理详情页展示内容
 │  └─ lib/index.js                     #   路由 / 闸门 / /anti / 白名单 / 审计
-├─ plugin/anti-to-dsh/                 # Antigravity 侧标准 Plugin（v3.0.0）
+├─ plugin/anti-to-dsh/                 # Antigravity 侧标准 Plugin（v3.1.0）
 │  ├─ plugin.json
 │  └─ skills/dsh-supervisor/
 │     ├─ SKILL.md
@@ -66,7 +66,7 @@ anti-to-dsh/
 └─ README.md
 
 # 构建产物不进仓库（见 .gitignore），只作为 GitHub Releases 附件分发：
-#   dist/anti-to-dsh-bridge-3.0.0.tgz
+#   dist/anti-to-dsh-bridge-3.1.0.tgz
 #   anti-to-dsh-plugin.zip
 ```
 
@@ -93,12 +93,12 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 | 附件 | 用途 |
 | --- | --- |
-| `anti-to-dsh-bridge-3.0.0.tgz` | DSH 侧标准 Bundle（离线安装，不联网） |
+| `anti-to-dsh-bridge-3.1.0.tgz` | DSH 侧标准 Bundle（离线安装，不联网） |
 | `anti-to-dsh-plugin.zip` | Antigravity 侧标准 Plugin |
 
 ```powershell
 # 1) DSH 侧：把 Bundle 装进 desktop profile
-dsh plugin --profile desktop add .\anti-to-dsh-bridge-3.0.0.tgz --offline
+dsh plugin --profile desktop add .\anti-to-dsh-bridge-3.1.0.tgz --offline
 #    也可以走图形界面：DSH 桌面版 -> 插件管理 -> 安装本地 Bundle -> 选中该 .tgz
 
 # 2) Antigravity 侧：解压到插件目录（确保最终目录名是 anti-to-dsh，内含 plugin.json）
@@ -201,10 +201,11 @@ $Bridge = "$env:USERPROFILE\.gemini\config\plugins\anti-to-dsh\skills\dsh-superv
 
 & $Bridge status                                   # 闸门模式 / 白名单 / 最近请求 / 版本
 & $Bridge sessions [--cwd <dir>] [-a]              # 会话列表（白名单生效时自动过滤）
-& $Bridge new -C <dir> [--title ...] [--permission read-only|workspace-write]
-& $Bridge send <sid> "<text>" [--steer] [--tag dispatch|steer|review|takeover|none] [--watch]
-& $Bridge run -C <dir> [--sid <sid>] "<text>"      # 建会话 + 发指令 + 监听直到本轮完成
-& $Bridge watch <sid> [--exit-on-idle] [-v]        # NDJSON 事件流
+& $Bridge new -C <dir> [--title ...] [--permission read-only|workspace-write] [--effort off|low|medium|high|max]
+& $Bridge send <sid> "<text>" [--steer] [--effort ...] [--queue] [--tag ...] [--watch] [--summary --max-errors 2 --max-tools 25]
+& $Bridge run -C <dir> [--sid <sid>] [--effort ...] [--queue] [--summary --max-errors 2 --max-tools 25] "<text>"
+& $Bridge watch <sid> [--exit-on-idle] [--summary --max-errors 2 --max-tools 25] [-v]
+& $Bridge model <sid> [--effort ...] [--provider ...] [--model ...] [--save-default]
 & $Bridge state <sid>                              # running / pendingInput
 & $Bridge log <sid> [-n 30] [-v]                   # 历史记录
 & $Bridge cmd <sid> /permission workspace-write
@@ -225,6 +226,7 @@ $Bridge = "$env:USERPROFILE\.gemini\config\plugins\anti-to-dsh\skills\dsh-superv
 | `423` | `bridge/paused` | DSH 用户主动熔断 → 请用户在 DSH 里 `/anti resume` |
 | `403` | `bridge/read-only` | DSH 处于只读 → 请用户 `/anti full` |
 | `403` | `bridge/workspace-denied` | 目标 `cwd` 不在白名单 → 请用户确认 `allowedWorkspaces` |
+| `409` | `bridge/session-busy` | 会话运行中（可能用户亲自操作）→ 用 `--steer` 纠偏或 `--queue` 强制排队 |
 | `401` | `unauthorized` | token 不一致（多为刚 `/anti rotate`）→ 重新对齐 |
 | `503` | `bridge/disposed` | 插件热关闭中 → 等重载完成 |
 
@@ -287,6 +289,13 @@ DSH 侧刚执行过 `/anti rotate`，本地 token 文件已过期 → 重跑 `st
 
 ## 9. 版本历史
 
+- **v3.1.0** — 插件导出 `Config` Schema（可视化配置表单）；新增会话级思考强度/模型切换
+  `POST /sessions/:id/model`（默认仅当前会话生效，`saveDefault` 才写全局）；`POST /sessions` 支持
+  `reasoningEffort`；人机并发礼让（运行中默认 `409 bridge/session-busy`，`--steer`/`--queue` 放行）；
+  `ask_user_question` 实时捕获为 `bridge/question` 与 `question-required`；`/health` 增加 `hostVersion`
+  与细化 `capabilities`；CLI 新增 `--effort` / `--queue` / `--summary` / `--max-errors` / `--max-tools`
+  与 `model` 子命令；SKILL 增加任务分工红线、思考强度选择、默认监督摘要与早退、Git 保护点、
+  一任务一新会话、省 Token 审校法、并发防插队规范；兼容 DSH `0.3.0-rc.1` / `0.3.0-rc.2`。
 - **v3.0.0** — 双向标准插件化：DSH 侧升级为带 `dsh.bundle.patch` / `dsh.compatibility`
   清单的零依赖 Bundle（三态闸门 + 原生 `/anti` + 白名单 + 审计 + 瞬断热关闭 + `workspaceId`
   提取修复）；Antigravity 侧改为完全自包含 Plugin（内嵌 CLI、`%~dp0` 定位）；
