@@ -1,4 +1,4 @@
-# anti-to-dsh-bridge v3.1.1
+# anti-to-dsh-bridge v3.2.0
 
 把 DeepSeek Harness（DSH）桌面版/网页版变成一个可以被 **Google Antigravity** 实时指挥的"执行端"：
 Antigravity 通过本机回环 HTTP + NDJSON 事件流，直接在 **DSH 自己进程内** 新建会话、下发任务、
@@ -65,12 +65,14 @@ Antigravity 通过本机回环 HTTP + NDJSON 事件流，直接在 **DSH 自己�
 curl -H "Authorization: Bearer $(cat ~/.dsh/.anti-to-dsh-token)" http://127.0.0.1:3089/health
 ```
 
-返回 `plugin: "anti-to-dsh-bridge"`、`version`、`hostVersion`、`mode`、`allowedWorkspaces`、`lastRequestAt`、`sessionsCount`、
+返回 `plugin: "anti-to-dsh-bridge"`、`version`、`hostVersion`、`mode`、`allowedWorkspaces`、`defaultModel`（含 `provider` / `model` / `reasoningEffort` / `supportedEfforts`）、`supportedEfforts`、`lastRequestAt`、`sessionsCount`、
 `pendingInputs`、`capabilities`（含 `selectModel` / `workspaceCreate` / `commandsExecute` / `configSchema`）等字段。
+`defaultModel` 通过 `agentDefaultModel.currentSelection()` 读取，并以 1500ms 超时保护解析模型支持的 effort 档位；无法读取时为 `null`。
 `/health` 不受三态闸门影响，因此熔断状态下仍可探活。
 
 ## 版本
 
+- 3.2.0 — `/health` 新增 `defaultModel` 与 `supportedEfforts`（1500ms 超时保护）；`setSessionModel` 对不支持的 effort 返回 `400 bridge/unsupported-effort` 并附 `supportedEfforts`；`POST /sessions` 在 effort 设置失败时仍返回 200（附 `model: null` 与 `modelWarning`）；Antigravity 侧 CLI/SKILL 同步升级到 3.2.0，新增 `--file/--delete-file`、`--diff-stat/--no-diff-stat`、`--max-reply-chars`、`--from-cursor`、`--exit-on-idle`、`status --compact`，`SKILL.md` 瘦身并拆出 `REFERENCE.md`。
 - 3.1.1 — 修复 v3.1.0 仅导出宿主 `Config` Schema 且缺少 `.volatile()` 导致 DSH `0.3.0-rc.2` 插件详情页无可视化配置表单的问题：补齐 `.volatile()` 热更新与 `capabilities.settingsForm` 自检；新增零构建浏览器半侧 `lib/client.js`（`dsh.client` + `plugins.bundle.config` / `plugins.row.config`）与内置同源设置路由 `GET/POST /api/anti-to-dsh-bridge/config`、`POST /api/anti-to-dsh-bridge/rotate-token`；修复 `/anti` 切换后在设置卡片切回默认模式的状态同步边界。
 - 3.1.0 — 导出 `Config` Schema 支持插件管理页可视化配置；新增会话级 `POST /sessions/:id/model`
   （思考强度/模型切换，默认仅当前会话生效）；`POST /sessions` 支持 `reasoningEffort`；人机并发礼让

@@ -9,7 +9,7 @@ export const name = "anti-to-dsh-bridge";
 export const inject = ["sessionController", "workspaceController"];
 
 export const PLUGIN_ID = "anti-to-dsh-bridge";
-export const PLUGIN_VERSION = "3.1.1";
+export const PLUGIN_VERSION = "3.2.0";
 
 export const Config = z.object({
   mode: z
@@ -142,10 +142,14 @@ function pathInside(parentKey, childKey) {
 
 function formatError(err) {
   if (!err) return { code: "unknown", message: "unknown error" };
-  return {
+  const out = {
     code: err.code || err.name || "internal",
     message: err.message || String(err),
   };
+  if (Array.isArray(err.supportedEfforts)) {
+    out.supportedEfforts = err.supportedEfforts;
+  }
+  return out;
 }
 
 function unwrapRecord(rec) {
@@ -602,6 +606,31 @@ export function apply(ctx, config = {}) {
     return { provider, model, reasoningEffort };
   }
 
+  async function resolveSupportedEfforts(provider, model, signal) {
+    if (!provider || !model) return null;
+    try {
+      const llm = ctx.get?.("llm");
+      if (!llm || typeof llm.resolveModelInfo !== "function") return null;
+      const info = await llm.resolveModelInfo(provider, model, signal);
+      const out = [];
+      const add = (value) => {
+        if (typeof value === "string" && value && !out.includes(value)) out.push(value);
+      };
+      const efforts = info?.reasoning?.efforts;
+      if (Array.isArray(efforts)) {
+        for (const e of efforts) {
+          add(typeof e === "string" ? e : e?.id);
+        }
+      }
+      if (out.length === 0 && info?.reasoningEfforts && typeof info.reasoningEfforts === "object") {
+        for (const key of Object.keys(info.reasoningEfforts)) add(key);
+      }
+      return out;
+    } catch {
+      return null;
+    }
+  }
+
   async function setSessionModel(sessionId, body, signal) {
     const reasoningEffort = body.reasoningEffort;
     let provider = typeof body.provider === "string" ? body.provider.trim() : "";
@@ -637,7 +666,21 @@ export function apply(ctx, config = {}) {
     };
     const llm = ctx.get?.("llm");
     if (typeof llm?.resolveCallConfig === "function") {
-      await llm.resolveCallConfig(selected);
+      try {
+        await llm.resolveCallConfig(selected);
+      } catch (err) {
+        const msg = String(err?.message || "");
+        if (err?.code === "UNSUPPORTED_REASONING_EFFORT" || msg.includes("UNSUPPORTED_REASONING_EFFORT")) {
+          const supported = (await resolveSupportedEfforts(provider, model, signal)) ?? [];
+          const effortLabel = reasoningEffort !== undefined ? String(reasoningEffort) : "(default)";
+          const options = supported.length > 0 ? supported.join(", ") : "（无可用档位信息）";
+          throw Object.assign(
+            new Error(`模型不支持 reasoningEffort=${effortLabel}；可选档位: ${options}`),
+            { statusCode: 400, code: "bridge/unsupported-effort", supportedEfforts: supported },
+          );
+        }
+        throw err;
+      }
     }
     if (!agent?.model || typeof agent.model.select !== "function") {
       throw Object.assign(new Error("agent.model.select is unavailable"), { statusCode: 501 });
@@ -1024,6 +1067,48 @@ export function apply(ctx, config = {}) {
     } catch {
       items = [];
     }
+    let defaultModel = null;
+    let supportedEfforts = [];
+    try {
+      const defSvc = ctx.get?.("agentDefaultModel") ?? ctx.agentDefaultModel;
+      const def = await (defSvc?.currentSelection?.() ?? defSvc?.getSelection?.());
+      if (def && typeof def === "object" && def.provider && def.model) {
+        try {
+          const ac = new AbortController();
+          let timer;
+          try {
+            const timeout = new Promise((resolve) => {
+              timer = setTimeout(() => {
+                try {
+                  ac.abort();
+                } catch {
+                  // ignore abort errors
+                }
+                resolve(null);
+              }, 1500);
+            });
+            const efforts = await Promise.race([
+              resolveSupportedEfforts(def.provider, def.model, ac.signal),
+              timeout,
+            ]);
+            supportedEfforts = Array.isArray(efforts) ? efforts : [];
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        } catch {
+          supportedEfforts = [];
+        }
+        defaultModel = {
+          provider: def.provider,
+          model: def.model,
+          reasoningEffort: def.reasoningEffort ?? null,
+          supportedEfforts,
+        };
+      }
+    } catch {
+      defaultModel = null;
+      supportedEfforts = [];
+    }
     return {
       ok: true,
       plugin: PLUGIN_ID,
@@ -1037,6 +1122,8 @@ export function apply(ctx, config = {}) {
       modeUpdatedBy,
       allowedWorkspaces: [...whitelist],
       allowedWorkspacesActive: whitelistActive,
+      defaultModel,
+      supportedEfforts,
       lastRequestAt,
       auditLog: auditEnabled ? auditFile : null,
       controlFile,
@@ -1233,8 +1320,14 @@ export function apply(ctx, config = {}) {
           permissionResult = await runSlashCommand(sessionId, `/permission ${body.permission}`, ac.signal);
         }
         let modelResult = null;
+        let modelWarning = null;
         if (body.reasoningEffort !== undefined) {
-          modelResult = await setSessionModel(sessionId, { reasoningEffort: body.reasoningEffort }, ac.signal);
+          try {
+            modelResult = await setSessionModel(sessionId, { reasoningEffort: body.reasoningEffort }, ac.signal);
+          } catch (err) {
+            modelWarning = formatError(err);
+            log("warn", `setSessionModel failed after creating ${sessionId}: ${err?.message || err}`);
+          }
         }
         return sendJson(res, 200, {
           ok: true,
@@ -1243,7 +1336,11 @@ export function apply(ctx, config = {}) {
           cwd,
           agentPreset: created.agentPreset || null,
           permission: permissionResult,
-          ...(modelResult ? { model: modelResult } : {}),
+          ...(modelWarning
+            ? { model: null, modelWarning }
+            : modelResult
+              ? { model: modelResult }
+              : {}),
         });
       }
 

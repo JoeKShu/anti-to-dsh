@@ -1,6 +1,6 @@
 {
   "name": "anti-to-dsh-bridge",
-  "version": "3.1.1",
+  "version": "3.2.0",
   "description": "Loopback HTTP/SSE bridge bundle that lets Antigravity orchestrate, supervise, steer and review DeepSeek Harness Desktop sessions in real time, with a three-state circuit breaker, workspace allow-list, audit log and a native /anti slash command.",
   "type": "module",
   "main": "./lib/index.js",

@@ -3,7 +3,7 @@
 让 **Antigravity** 直接指挥、实时监督、中途纠偏、并独立审核正在运行的
 **DeepSeek Harness 桌面版（DSH）** —— 而不是把它当成一个黑盒命令行。
 
-> 当前版本：**v3.1.1**（DSH 侧 Bundle `anti-to-dsh-bridge` **v3.1.1** + Antigravity 侧 Plugin `anti-to-dsh` **v3.1.1**）
+> 当前版本：**v3.2.0**（DSH 侧 Bundle `anti-to-dsh-bridge` **v3.2.0** + Antigravity 侧 Plugin `anti-to-dsh` **v3.2.0**）
 > 已验证运行时：DSH **0.3.0-rc.1 / 0.3.0-rc.2**（Bundle 声明的兼容范围 `>=0.2.2-rc.1 <0.4.0-0`）
 > 许可证：MIT
 
@@ -28,7 +28,7 @@
 │ Antigravity            │                    │ DeepSeek Harness 桌面版       │
 │                        │                    │                              │
 │ 标准 Plugin            │  HTTP 127.0.0.1    │ 标准 Bundle                  │
-│ anti-to-dsh v3.1.1     │   Bearer Token     │ anti-to-dsh-bridge v3.1.1    │
+│ anti-to-dsh v3.2.0     │   Bearer Token     │ anti-to-dsh-bridge v3.2.0    │
 │  ├─ SKILL.md           │ ─────────────────► │  ├─ cordis.patch.yml         │
 │  └─ scripts/           │                    │  ├─ lib/index.js (纯 Node)   │
 │      dsh-bridge.cmd ───┘                    │  └─ /anti 聊天框命令         │
@@ -47,17 +47,18 @@
 
 ```
 anti-to-dsh/
-├─ dsh-plugin/anti-to-dsh-bridge/      # DSH 侧标准 Bundle（v3.1.1）
+├─ dsh-plugin/anti-to-dsh-bridge/      # DSH 侧标准 Bundle（v3.2.0）
 │  ├─ package.json                     #   含 dsh.bundle.patch + dsh.compatibility
 │  ├─ cordis.patch.yml                 #   - insert: 标准挂载片段
 │  ├─ README.md                        #   插件管理详情页展示内容
 │  └─ lib/index.js                     #   路由 / 闸门 / /anti / 白名单 / 审计
-├─ plugin/anti-to-dsh/                 # Antigravity 侧标准 Plugin（v3.1.1）
+├─ plugin/anti-to-dsh/                 # Antigravity 侧标准 Plugin（v3.2.0）
 │  ├─ plugin.json
 │  └─ skills/dsh-supervisor/
-│     ├─ SKILL.md
+│     ├─ SKILL.md                      # 核心瘦身版（≤ 4,500 bytes）
+│     ├─ REFERENCE.md                  # 完整错误码 / CLI / 接管参考
 │     └─ scripts/{dsh-bridge.py,dsh-bridge.cmd}   # 内嵌 CLI（自包含）
-├─ skill/dsh-supervisor/SKILL.md       # 旧式全局 Skill 副本（兼容）
+├─ skill/dsh-supervisor/{SKILL.md,REFERENCE.md}   # 旧式全局 Skill 副本（兼容）
 ├─ bin/{dsh-bridge.py,dsh-bridge.cmd,dsh.cmd}     # 向后兼容副本 + dsh 包装器
 ├─ install.ps1                         # 通用安装器（零联网秒装）
 ├─ uninstall-desktop-plugin.ps1        # 干净卸载
@@ -66,7 +67,7 @@ anti-to-dsh/
 └─ README.md
 
 # 构建产物不进仓库（见 .gitignore），只作为 GitHub Releases 附件分发：
-#   dist/anti-to-dsh-bridge-3.1.1.tgz
+#   dist/anti-to-dsh-bridge-3.2.0.tgz
 #   anti-to-dsh-plugin.zip
 ```
 
@@ -93,12 +94,12 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 | 附件 | 用途 |
 | --- | --- |
-| `anti-to-dsh-bridge-3.1.1.tgz` | DSH 侧标准 Bundle（离线安装，不联网） |
+| `anti-to-dsh-bridge-3.2.0.tgz` | DSH 侧标准 Bundle（离线安装，不联网） |
 | `anti-to-dsh-plugin.zip` | Antigravity 侧标准 Plugin |
 
 ```powershell
 # 1) DSH 侧：把 Bundle 装进 desktop profile
-dsh plugin --profile desktop add .\anti-to-dsh-bridge-3.1.1.tgz --offline
+dsh plugin --profile desktop add .\anti-to-dsh-bridge-3.2.0.tgz --offline
 #    也可以走图形界面：DSH 桌面版 -> 插件管理 -> 安装本地 Bundle -> 选中该 .tgz
 
 # 2) Antigravity 侧：解压到插件目录（确保最终目录名是 anti-to-dsh，内含 plugin.json）
@@ -199,15 +200,15 @@ Expand-Archive .\anti-to-dsh-plugin.zip -DestinationPath "$env:USERPROFILE\.gemi
 # 插件内嵌（推荐，装完即可用）
 $Bridge = "$env:USERPROFILE\.gemini\config\plugins\anti-to-dsh\skills\dsh-supervisor\scripts\dsh-bridge.cmd"
 
-& $Bridge status                                   # 闸门模式 / 白名单 / 最近请求 / 版本
+& $Bridge status [--compact]                        # 闸门模式 / 白名单 / 最近请求 / 版本（--compact 单行）
 & $Bridge sessions [--cwd <dir>] [-a]              # 会话列表（白名单生效时自动过滤）
 & $Bridge new -C <dir> [--title ...] [--permission read-only|workspace-write] [--effort off|low|medium|high|max]
-& $Bridge send <sid> "<text>" [--steer] [--effort ...] [--queue] [--tag ...] [--watch] [--summary --max-errors 2 --max-tools 25]
-& $Bridge run -C <dir> [--sid <sid>] [--effort ...] [--queue] [--summary --max-errors 2 --max-tools 25] "<text>"
-& $Bridge watch <sid> [--exit-on-idle] [--summary --max-errors 2 --max-tools 25] [-v]
+& $Bridge send <sid> [--file <path>] [--delete-file] [--steer] [--effort ...] [--queue] [--tag ...] [--watch] [--exit-on-idle] [--summary --max-errors 2 --max-tools 25] [--max-reply-chars N] [--diff-stat|--no-diff-stat]
+& $Bridge run -C <dir> [--sid <sid>] [--effort ...] [--queue] [--file <path>] [--delete-file] [--exit-on-idle] [--summary --max-errors 2 --max-tools 25] [--max-reply-chars N] [--diff-stat|--no-diff-stat] "<text>"
+& $Bridge watch <sid> [--exit-on-idle] [--from-cursor] [--since N] [--summary --max-errors 2 --max-tools 25] [--max-reply-chars N] [--diff-stat|--no-diff-stat] [-v]
 & $Bridge model <sid> [--effort ...] [--provider ...] [--model ...] [--save-default]
 & $Bridge state <sid>                              # running / pendingInput
-& $Bridge log <sid> [-n 30] [-v]                   # 历史记录
+& $Bridge log <sid> [-n 30] [-v] [--json]          # 历史记录（--json/--url 可放在子命令之后）
 & $Bridge cmd <sid> /permission workspace-write
 & $Bridge rename <sid> "<new title>"
 & $Bridge cancel <sid>                             # 干净中止当前 turn
@@ -216,6 +217,7 @@ $Bridge = "$env:USERPROFILE\.gemini\config\plugins\anti-to-dsh\skills\dsh-superv
 > 装了 PATH 后 `dsh-bridge status` 等价。Python 解释器按
 > `%DSH_BRIDGE_PYTHON%` → `py -3` → `python` 顺序自动选择，无需改脚本。
 > Windows 下若用了 Antigravity 沙箱，需要 `BypassSandbox: true`。
+> v3.2.0 CLI 新增：`--file/--delete-file`（多行简报走文件，防 `cmd.exe` 截断）、`--diff-stat/--no-diff-stat`、`--max-reply-chars`、`--from-cursor`、`--exit-on-idle`、`status --compact`；`--effort` 不支持时自动降级并告警。
 
 ### 错误即熔断（重要）
 
@@ -289,6 +291,7 @@ DSH 侧刚执行过 `/anti rotate`，本地 token 文件已过期 → 重跑 `st
 
 ## 9. 版本历史
 
+- **v3.2.0** — 双侧版本统一为 `3.2.0`；插件 `/health` 新增 `defaultModel` 与 `supportedEfforts` 上报（1500ms 超时保护），`setSessionModel` 对不支持的 effort 返回 `400 bridge/unsupported-effort`（附 `supportedEfforts`），`POST /sessions` 在 effort 设置失败时仍返回 200 并附 `model: null` / `modelWarning`；CLI 新增 `--file/--delete-file`、`--diff-stat/--no-diff-stat`、`--max-reply-chars`、`--from-cursor`、`--exit-on-idle`、`status --compact`，`--json/--url` 支持子命令后置，effort 不兼容自动降级并告警；`SKILL.md` 瘦身至 ≤ 4,500 bytes，完整细节拆入同目录 `REFERENCE.md`。
 - **v3.1.1** — **修复** `v3.1.0` 仅导出宿主 `Config` Schema 且未带 `.volatile()` 导致在 DSH `0.3.0-rc.2`
   插件管理详情页不显示可视化配置表单的问题：补齐 `Config` 字段 `.volatile()` 与热更新监听
   （`mode` / `allowedWorkspaces` / `auditLog` 保存即刻生效，`/health` 新增 `capabilities.settingsForm` 自检）；
