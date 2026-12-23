@@ -1,10 +1,10 @@
-# DSH Supervisor Reference (v3.2.0)
+# DSH Supervisor Reference (v3.3.1)
 
 本文件是 `SKILL.md` 的完整进阶参考：错误码处置、全部 CLI 参数、`/anti` 命令、半路接管、并发与提问处理、`dsh headless` 显式回退，以及安全与审计规则。
 
 ## 1. 角色与调用约定
 
-- Antigravity 是 **编排者、监督者、独立审校者**；本地 DeepSeek Harness（`dsh` v0.2.2+，已验证 0.2.2-rc.5 / 0.3.0-rc.1 / 0.3.0-rc.2）是 **执行者**。
+- Antigravity 是 **编排者、监督者、独立审校者**；本地 DeepSeek Harness（`dsh` v0.2.2+，已验证 0.2.2-rc.5 / 0.3.0-rc.1 / 0.3.0-rc.2 / 0.3.0-rc.3 / 0.3.0-rc.4）是 **执行者**。
 - 通信链路是双向标准插件：Antigravity 侧 Plugin `anti-to-dsh`（内嵌 `dsh-bridge`）经 `HTTP 127.0.0.1:3089` 连接 DSH 桌面版 Bundle `anti-to-dsh-bridge`（Cordis patch）。
 - **Windows / Sandbox**：桥接 CLI（连接 `127.0.0.1:3089`）与 `dsh`（访问 `~/.dsh` 及本地模型网关）都需要在 `run_command` 中启用 `BypassSandbox: true`。
 - CLI 随插件分发，**不要**依赖 `~/.dsh/dsh-bridge/` 或全局 `PATH`：
@@ -47,10 +47,10 @@ $Bridge = "$env:USERPROFILE\.gemini\config\plugins\anti-to-dsh\skills\dsh-superv
 | --- | --- |
 | 文档 / 配置 / 小改动 | `low`（默认） |
 | 常规功能开发 | `medium`（仅确有必要时） |
-| 复杂架构 / 疑难 Bug | `high` |
+| 复杂架构 / 疑难 Bug | `high` 或 `xhigh` |
 | 关闭思考 / 极限推理 | `off` / `max` |
 
-- 档位顺序：`off < low < medium < high < max`。
+- 档位顺序：`off < low < medium < high < xhigh < max`。
 - CLI 设置 effort 失败且错误为 `UNSUPPORTED_REASONING_EFFORT` / `bridge/unsupported-effort` 时，会按 `supportedEfforts` 选最近较低档（无则最近较高档）；无列表时 `medium→low`、`max→high`，只重试一次并打印 `⚠️ 模型不支持 effort=X，已自动降级为 Y`。其他错误照常抛出。
 - `new` / `run` 新建会话时，`POST /sessions` 不再携带 `reasoningEffort`，改为建好后调用 `POST /sessions/<sid>/model`；若创建时 effort 不兼容，`POST /sessions` 仍返回 HTTP 200（含 `sessionId`）并附 `model: null` 与 `modelWarning`，避免孤儿会话。
 
@@ -59,10 +59,24 @@ $Bridge = "$env:USERPROFILE\.gemini\config\plugins\anti-to-dsh\skills\dsh-superv
 ```powershell
 --summary --max-errors 2 --max-tools 25
 ```
+分层 `--max-tools`：纯探索/微调 `25`；只读审计 `60`；重型多文件改造 `80~120` 或 `0`（不限）。高阈值或 `0` 时配合默认心跳 `--heartbeat-secs 30 --heartbeat-tools 15`。
 - `--summary` 把完整 NDJSON 写入日志文件并在开头打印路径，stdout 只保留高信噪比摘要；`--log-file` 可覆盖路径，日志始终写 100% 原始 NDJSON。
-- 出现 `SANDBOX_PREPARATION_FAILED` 或连续 2 次工具报错时，打印 `⚠️ [早退告警]` 并以退出码 `2` 早退。
-- 单轮工具调用超过 25 次时以退出码 `3` 早退，告警附带续接提示：`续接：dsh-bridge watch <sid> --from-cursor --exit-on-idle --summary`。
-- 收到告警后立即用 `--steer` 介入，不要放任空转。
+- 出现 `SANDBOX_PREPARATION_FAILED` 或连续出错步时，打印 `⚠️ [早退告警]` 并以退出码 `2` 早退。
+- 单轮工具调用超过 `--max-tools`（探索默认 25）时以退出码 `3` 早退，告警附带续接提示：`续接：dsh-bridge watch <sid> --from-cursor --exit-on-idle --summary`。
+- **D18**：早退后先 `state <sid>` 确认是否已自愈；确认仍卡住再 `--steer`。不要把一次性软错误当成必须插话。
+- **D13**：在 PowerShell 5.1 里读 CLI 退出码必须看 `$LASTEXITCODE`。裸 `powershell -Command "..."` 会把子进程非零退出压平为 `1`，不能据此区分码 `2..7`。
+
+### 退出码（`0..7`）
+| 码 | 含义 |
+| --- | --- |
+| `0` | 正常结束 |
+| `1` | 报错，或 `cmd` 失败 |
+| `2` | 连续出错步，或沙盒准备失败 |
+| `3` | 工具调用超限（`--max-tools`） |
+| `4` | 待审批（`--exit-on-approval` 时退出；默认可用 `--no-exit-on-approval` 保持挂起） |
+| `5` | 待提问（`bridge/question`） |
+| `6` | 异常结束（如 HTTP 429 / QUOTA） |
+| `7` | 被中止（`cancel` 或宿主中断） |
 
 ### Git 保护点与规划
 - 复杂任务先让 DSH 用 `/plan` 或 `--permission read-only` 过方案，审过方案后再切 `workspace-write` 开写。
@@ -87,7 +101,8 @@ $Bridge = "$env:USERPROFILE\.gemini\config\plugins\anti-to-dsh\skills\dsh-superv
 | `HTTP 401` | `unauthorized` | 汇报 token 不一致（多为 DSH 侧刚 `/anti rotate`），请用户重新 `rotate` 对齐，再重跑 `status` | 手工猜 token、复用旧 token |
 | `HTTP 403` | `bridge/read-only` | 停止写操作，汇报「DSH 侧只读」，请用户执行 `/anti full` | 反复试探写接口、降级 headless |
 | `HTTP 403` | `bridge/workspace-denied` | 停止，汇报被拒 `cwd` 与当前白名单，请用户确认 `allowedWorkspaces` | 换 `sessionId`/`cwd` 反复试探白名单边界 |
-| `HTTP 404` | `not-found` | 多为 DSH 侧旧插件缺少能力；请在插件管理升级 `anti-to-dsh-bridge` 后重载 | 反复重试旧路由 |
+| `HTTP 404` | `session/not-found` | 会话不存在或 `sessionId` 写错：核对 `sessions` 列表后停止重试 | 把路由缺失当成会话丢失反复建会话 |
+| `HTTP 404` | 路由缺失（无 `session/not-found`） | DSH 侧旧插件缺少该能力（如 `states` / `preflight` / `log --tail`）；升级 `anti-to-dsh-bridge` 后重载 | 反复重试旧路由 |
 | `HTTP 409` | `bridge/session-busy` | 会话正在运行（可能用户亲自操作）：改用 `--steer` 纠偏，或加 `--queue` 强制排队，或先 `state <sid>` 等本轮结束 | 未确认状态就反复重试、强行插队 |
 | `HTTP 423` | `bridge/paused` | 停止一切写操作，汇报「DSH 侧处于 paused」，请用户在 DSH 会话里执行 `/anti resume` | 重试、换端点、改 token、降级 headless |
 | `HTTP 503` | `bridge/disposed` | 等桌面版重启 / 插件重载完成后重试 | 立刻改走 headless |
@@ -107,6 +122,7 @@ $Bridge = "$env:USERPROFILE\.gemini\config\plugins\anti-to-dsh\skills\dsh-superv
 # 探索/规划阶段改用 --permission read-only
 ```
    记录完整 `sessionId`。目标目录不在 `allowedWorkspaces` 时会收到 403 `bridge/workspace-denied`：如实汇报，不要改道。
+   **D13 · `new` 回显**：`permissionRequested` 是调用方传入的权限档；`permissionApplied` 是宿主实际生效档（不一致时以 Applied 为准并写进汇报）。`presetApplied(host)` 是宿主侧实际套上的预设名，不是请求字符串的回声。退出码仍按 D13 用 `$LASTEXITCODE` 读取。
 3. 用有界简报派发并监听直到空闲；多行简报必须写文件后 `--file <path>` 传参，禁止多行位置参数（防 `cmd.exe` 截断）：
 ```powershell
 & $Bridge send <sessionId> --file "<brief.md>" --tag dispatch --watch --summary --max-errors 2 --max-tools 25
@@ -130,6 +146,7 @@ $Bridge = "$env:USERPROFILE\.gemini\config\plugins\anti-to-dsh\skills\dsh-superv
 1. 读取 DSH 最终输出（必要时 `& $Bridge log <sessionId> -n 15`）。
 2. 亲自在工作区验证：只审 `git status --short` + `git diff`，并亲自运行 build / linter / test suite；检查回归、残留调试文件、未满足的验收标准。
 3. 只有 diff 出现疑点时才读取相关局部代码。
+4. 顺手检查工作区根目录与构建目录，清掉 `cua_run_code` 等留下的临时探针文件（见 §12）。**D22**：同时检查 `.*` 隐藏点文件（如 `.probe`），禁止整目录 `git add`，避免把点文件带进提交。
 
 ### 步骤 4 — 迭代修复与最终汇报
 - **发现问题**：把缺陷打包成单轮 Review 发给**原会话**：
@@ -161,7 +178,7 @@ $Bridge = "$env:USERPROFILE\.gemini\config\plugins\anti-to-dsh\skills\dsh-superv
    - 可选只读交接简报：`& $Bridge cmd <sessionId> /permission read-only`，再 `send --tag takeover --watch`；同时审校 `git status` / `git diff` / 测试。
 3. **接管指挥**：`& $Bridge cmd <sessionId> /permission workspace-write`，然后发送有界续作简报（`--tag takeover --watch`），按步骤 2→4 执行。
 
-## 8. `dsh-bridge` CLI 完整参考（v3.2.0）
+## 8. `dsh-bridge` CLI 完整参考（v3.3.1）
 
 全局选项：`--url <url>`（默认 `http://127.0.0.1:3089` 或 `DSH_BRIDGE_URL`）、`--json`（JSON/NDJSON 输出）。`--url` 与 `--json` 既可放在子命令之前，也可放在子命令之后（例如 `log <sid> -n 5 --json`）。
 
@@ -169,32 +186,50 @@ $Bridge = "$env:USERPROFILE\.gemini\config\plugins\anti-to-dsh\skills\dsh-superv
 ```powershell
 & $Bridge status [--compact] [--json]
 & $Bridge sessions [--cwd <dir>] [-a] [--json]
-& $Bridge new -C <dir> [--title <title>] [--permission read-only|workspace-write] [--effort off|low|medium|high|max] [--json]
-& $Bridge send <sid> [<text>] [--file <path>] [--delete-file] [--steer] [--effort <level>] [--queue] [--tag <tag>] [--watch] [--exit-on-idle] [--summary] [--log-file <path>] [--max-errors N] [--max-tools N] [--max-reply-chars N] [--diff-stat|--no-diff-stat] [-v] [--json]
-& $Bridge run [-C <dir>] [--sid <sid>] [--title <title>] [--preset <preset>] [--permission <preset>] [--file <path>] [--delete-file] [--exit-on-idle] [--steer] [--effort <level>] [--queue] [--tag <tag>] [--summary] [--log-file <path>] [--max-errors N] [--max-tools N] [--max-reply-chars N] [--diff-stat|--no-diff-stat] [-v] [--json] [<text>]
-& $Bridge watch <sid> [--exit-on-idle] [--since <seq>] [--from-cursor] [--summary] [--log-file <path>] [--max-errors N] [--max-tools N] [--max-reply-chars N] [--diff-stat|--no-diff-stat] [-v] [--json]
+& $Bridge states [sid...] [--active] [--json]
+& $Bridge preflight -C <dir> [--json]
+& $Bridge new -C <dir> [--title <title>] [--permission read-only|workspace-write] [--effort off|low|medium|high|xhigh|max] [--json]
+& $Bridge send <sid> [<text>] [--file <path>] [--delete-file] [--steer] [--effort <level>] [--queue] [--tag <tag>] [--watch] [--exit-on-idle] [--exit-on-approval|--no-exit-on-approval] [--pause-on-max-tools] [--summary] [--log-file <path>] [--max-errors N] [--max-tools N] [--heartbeat-tools N] [--heartbeat-secs N] [--max-reply-chars N] [--diff-stat|--no-diff-stat] [--diff-scope session|repo] [-v] [--json]
+& $Bridge run [-C <dir>] [--sid <sid>] [--title <title>] [--preset <preset>] [--permission <preset>] [--file <path>] [--delete-file] [--exit-on-idle] [--exit-on-approval|--no-exit-on-approval] [--pause-on-max-tools] [--steer] [--effort <level>] [--queue] [--tag <tag>] [--summary] [--log-file <path>] [--max-errors N] [--max-tools N] [--heartbeat-tools N] [--heartbeat-secs N] [--max-reply-chars N] [--diff-stat|--no-diff-stat] [--diff-scope session|repo] [-v] [--json] [<text>]
+& $Bridge watch <sid> [--exit-on-idle] [--exit-on-approval|--no-exit-on-approval] [--pause-on-max-tools] [--since <seq>] [--from-cursor [N]] [--summary] [--log-file <path>] [--max-errors N] [--max-tools N] [--heartbeat-tools N] [--heartbeat-secs N] [--max-reply-chars N] [--diff-stat|--no-diff-stat] [--diff-scope session|repo] [-v] [--json]
 & $Bridge state <sid> [--json]
-& $Bridge log <sid> [-n <limit>] [-v] [--json]
+& $Bridge log <sid> [-n <limit>|--tail [N]] [-v] [--json]
 & $Bridge cmd <sid> /permission <read-only|workspace-write>
 & $Bridge cmd <sid> /plan [off]
 & $Bridge cmd <sid> /compact
-& $Bridge model <sid> [--effort off|low|medium|high|max] [--provider <p> --model <m>] [--save-default] [--json]
+& $Bridge model <sid> [--effort off|low|medium|high|xhigh|max] [--provider <p> --model <m>] [--save-default] [--json]
 & $Bridge rename <sid> <new title> [--json]
 & $Bridge cancel <sid> [--json]
 ```
 
-### v3.2.0 新增/关键参数
+### v3.3.0 新增参数与子命令
+- `states [sid...] [--active]`：聚合一个或多个会话的运行态；`--active` 只列仍在跑的会话。多会话并行同目录时用它观察零重叠文件白名单是否被打破。
+- `preflight -C <dir>`：派发前检查目录。含外部编译器/SDK（MSVC / Visual Studio / Windows SDK）的项目必须先跑本命令；DSH 负责写码与静态自检，主控端统一编译验证。
+- **D20 · `log <sid> --tail`**：`-n` / `--limit` 的别名，**一次性**拉取最近 N 条 UTF-8 记录，**不是**实时跟随。默认 N 与 `-n` 相同。PowerShell 5.1 若自行 `Get-Content` 读摘要/NDJSON 日志，必须 `-Encoding UTF8`；优先直接 `log --tail`，由 CLI 按 UTF-8 输出。
+- `--exit-on-approval` / `--no-exit-on-approval`：遇到待审批时退出（码 `4`）或继续挂起等待桌面版处理。
+- `--pause-on-max-tools`：触及 `--max-tools` 时暂停而不是直接以码 `3` 结束。暂停后先 `state`，确认卡住再 `--steer`（D18）。
+- **D14 · 心跳**：`--heartbeat-tools N` / `--heartbeat-secs N` 是阈值（高 `--max-tools` 或 `0` 时默认 15 次工具或 30 秒）。相同签名的心跳去重；连续重复按退避拉长间隔，不把重复心跳当成新进展，也不因此重置 `--max-errors`。
+- `--diff-scope session|repo`：`session` 只统计本会话触碰的路径；`repo` 按仓库工作区对照基线。
+- `--effort` 增加 `xhigh`（顺序 `off < low < medium < high < xhigh < max`）。
+
+### v3.2.0 仍有效的关键参数
 - `-F/--file <path>`（`send`、`run`）：从 UTF-8 文件读取文本（兼容 UTF-8 BOM / PowerShell 5.1）；与位置文本同时提供（且文本不是 `-`）会报错；文件优先于 stdin。
 - `--delete-file`（`send`、`run`）：仅当 `POST /prompt` 成功后才删除 `--file` 指定的文件；发送失败绝不删除。
 - `--exit-on-idle`：`watch` 本轮结束后自动退出；`send` 上等价于隐含 `--watch`；`run` 默认即此行为（兼容保留）。
-- `--from-cursor`（`watch`）：先 `GET /sessions/<sid>/state` 取 `cursor` 作为 `since`；无论是否加此开关，连接时 `seq ≤ 连接时 cursor` 的重放事件只显示，不计入 `--max-tools` / `--max-errors`。
+- **D17 · `--from-cursor [N]` 四种写法**（`watch`）：
+  1. 省略：按 CLI 默认起点订阅（通常含可显示的历史重放）。
+  2. `--since N`：从显式序号 `N` 续接。
+  3. `--from-cursor`（无值）：先 `GET /sessions/<sid>/state`，用**当前游标**作为 `since`。
+  4. `--from-cursor N`：从指定序号 `N` 续接，不改用“此刻游标”。
+  连接时 `seq ≤ 当时游标` 的重放只显示，不计入 `--max-tools` / `--max-errors`。
+- **D15 · Turn 起始快照**：每个 turn 开始时只输出相对上一快照的增量（新增/变更路径），不重复刷全量。流中断后重挂会标注 `reattach`（或等价重挂标记）；重挂段里的旧序号只作对照，不重复计入工具/错误配额。
 - `--summary`：完整 NDJSON 写入日志文件，stdout 输出摘要；中间 assistant 消息后若出现 `tool/call` 则折叠为单行「中间消息」（首行 ≤ 200 字）；`turn/end`、`bridge/done`、question、approval 或流结束时作为最终回复输出；`-v` 不折叠。
 - `--max-reply-chars N`：摘要模式下最终回复上限，默认 2500，`0`=不截断；超长时保留头 72% + 尾 28%，中间插入 `… [已省略 N 字，完整内容见摘要日志] …`；日志文件仍写 100% 原始 NDJSON。
 - `--diff-stat` / `--no-diff-stat`：`--summary` 下默认开启；开流时通过 `GET /sessions` 取会话 `cwd`，若在 git 工作区内则记录基线 `git status --porcelain=v1 -uall`；每次 `turn/end` 汇总正则清单 ∪（当前 porcelain − 基线 porcelain），对已跟踪文件执行 `git diff --stat -- <files>`（最多 25 行），未跟踪新文件输出 `+ 新增: <path>`；仅处理 cwd 内路径；git 失败只打印 `（diff-stat 不可用：<原因>）`，不影响主流程与退出码。
 - `status --compact`：单行输出 `online | bridge vX / cli vY | host Z | mode=… | whitelist=none|N | streams=N | pending=N`；版本不一致追加第二行告警；`/health` 带 `defaultModel` / `supportedEfforts` 时一并显示。
-- `--max-errors N`：连续 N 次工具报错或出现 `SANDBOX_PREPARATION_FAILED` 时早退（退出码 2；0=不限）。
+- `--max-errors N`：连续 N 次工具报错或出现 `SANDBOX_PREPARATION_FAILED` 时早退（退出码 2；0=不限）。**D18**：`FS_AMBIGUOUS_EDIT` 是软错误，进入宽限（记一笔、不立刻顶满连续错误、不单独触发早退）；其它硬错误仍累计。早退后先 `state` 看是否已自愈。
 - `--max-tools N`：单轮工具调用超过 N 次时早退（退出码 3；0=不限），告警附带续接提示 `续接：dsh-bridge watch <sid> --from-cursor --exit-on-idle --summary`。
-- `--effort`：取值 `off|low|medium|high|max`；`model` 默认只改当前会话，只有 `--save-default` 才写桌面版全局默认。
+- `--effort`：取值 `off|low|medium|high|xhigh|max`；`model` 默认只改当前会话，只有 `--save-default` 才写桌面版全局默认。
 - 多行简报必须写文件后 `--file <path>` 传参，禁止多行位置参数（防 `cmd.exe` 截断）。
 
 ## 9. `dsh headless` 显式回退（仅用户明确指示）
@@ -235,8 +270,16 @@ Antigravity **不能**自己运行 `/anti`（它是 DSH 虚拟命令）。始终
 - **最小权限**：探索先 `read-only`，编码用 `workspace-write`；工作区之外或 `danger-full-access` 先询问用户。
 - **审计留痕**：除 `/health` 外每个桥接请求都会追加到 `~/.dsh/anti-to-dsh-audit.jsonl`（`method`、`path`、`mode`、`status`、`sessionId`、`cwd`、`action`、`summary`）；假设你的操作会被记录。
 - **独立验证**：宣布成功前必须由 Antigravity 审 `git diff` 并亲自运行测试/构建。
-- **按复杂度选 `--effort`**：默认 `low`；复杂架构或疑难 Bug 用 `high`；不盲用 `medium`。
+- **按复杂度选 `--effort`**：默认 `low`；复杂架构或疑难 Bug 用 `high` 或 `xhigh`；不盲用 `medium`。
 - **复杂任务先规划**：`/plan` 或 `--permission read-only`；工作区已脏时先 `git status` 并明确文件白名单。
-- **监督默认参数**：`--summary --max-errors 2 --max-tools 25`；收到 `⚠️ [早退告警]` 立即 `--steer`。
+- **监督默认参数**：`--summary --max-errors 2 --max-tools 25`；收到 `⚠️ [早退告警]` 后先 `state`，确认卡住再 `--steer`（D18）。
 - **一任务一会话 / 定期 `/compact`**：避免上下文污染与 Token 膨胀。
 - **按 diff 审校**：有 Git 时审 `git diff` + 跑测试/构建，只有 diff 可疑时才读局部代码。
+
+## 12. 已知宿主边界（Windows）
+
+- **D4 · NTFS ACL 与外部编译器沙盒**：桥接 CLI 与需要读本机 SDK 的命令在沙盒里可能被拒绝。含 MSVC / Visual Studio / Windows SDK 的项目不要在 DSH 会话内直接编译；派发前 `preflight -C <dir>`，由 DSH 写码与静态自检，主控端在沙盒外统一编译验证。意外的工作区读写被拒，先区分「策略性隔离」和「ACL 损坏」，不要为了编译去放宽整盘权限。
+- **D11 · `cua_run_code` 与 `pwsh` 沙盒边界不同**：两者可见的临时目录、探针落点和清理时机不一致。审校时检查工作区根目录与构建目录，删除 `cua_run_code` 留下的临时探针，不要把探针 diff 当成任务改动。
+- **D19 · 冻结公共头文件**：任务若被冻结的公共头挡住，且只能靠未文档化系统 API 或超过 50 行的绕行才能继续，执行端必须停下汇报，请主控开小口。禁止把 hack 写进业务 diff。
+- **D21 · 同文件并行编辑锁不在桥接插件内**：宿主/桥接不会替你锁同一文件。多会话必须靠契约（零重叠白名单）避免同文件并发写；发现交叉改动先停，不要假设插件会串行化保存。
+- **D22 · 隐藏点文件**：审校 `git status -uall` 与未跟踪项时显式看 `.*`（如 `.probe`）。不要 `git add .` / `git add -A` 扫整目录。

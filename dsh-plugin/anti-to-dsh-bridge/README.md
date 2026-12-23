@@ -1,4 +1,4 @@
-# anti-to-dsh-bridge v3.2.0
+# anti-to-dsh-bridge v3.3.1
 
 把 DeepSeek Harness（DSH）桌面版/网页版变成一个可以被 **Google Antigravity** 实时指挥的"执行端"：
 Antigravity 通过本机回环 HTTP + NDJSON 事件流，直接在 **DSH 自己进程内** 新建会话、下发任务、
@@ -13,6 +13,7 @@ Antigravity 通过本机回环 HTTP + NDJSON 事件流，直接在 **DSH 自己�
 | --- | --- |
 | 本机回环服务 | 默认 `http://127.0.0.1:3089`，仅绑定回环地址，强制 `Authorization: Bearer <token>` |
 | 会话接管 | `GET /sessions`、`GET /sessions/:id/state`、`GET /sessions/:id/events` |
+| 批量状态 | `POST /sessions/states`（只读；`readonly` 放行，`paused` 仍 `423`） |
 | 实时事件流 | `GET /sessions/:id/stream`（NDJSON，15s 心跳，可 `exitOnIdle=1` 自动收尾） |
 | 下发与纠偏 | `POST /sessions`、`POST /sessions/:id/prompt`（`mode: queue\|steer`；运行中默认 `409 bridge/session-busy`，`--steer` 或 `allowBusy` 放行） |
 | 思考强度/模型 | `POST /sessions/:id/model`（会话级 `reasoningEffort` 与 provider/model 切换，默认仅当前会话生效） |
@@ -26,7 +27,7 @@ Antigravity 通过本机回环 HTTP + NDJSON 事件流，直接在 **DSH 自己�
 | `/anti` 或 `/anti status` | 打印监听地址、当前模式、白名单、最近一次 Antigravity 请求时间、审计日志路径 |
 | `/anti pause` | 立即熔断：除 `GET /health` 外**所有**路由返回 `423` (`bridge/paused`) |
 | `/anti resume` 或 `/anti full` | 恢复全量放行 |
-| `/anti readonly` | 只读：仅放行 `/health`、`/sessions`、`/sessions/:id/state`、`/sessions/:id/events`、`/sessions/:id/stream`；写操作返回 `403` (`bridge/read-only`) |
+| `/anti readonly` | 只读：放行 `/health`、`/sessions`、`/sessions/:id/state`、`/sessions/:id/events`、`/sessions/:id/stream` 以及 `POST /sessions/states`；其它写操作返回 `403` (`bridge/read-only`) |
 | `/anti rotate` | 生成新的 32 字节随机 token 写入 `~/.dsh/.anti-to-dsh-token`，旧连接与旧 CLI 立即失效 |
 
 模式变更会持久化到 `~/.dsh/.anti-to-dsh-control.json`，**重启桌面版后仍然保留**。
@@ -70,8 +71,18 @@ curl -H "Authorization: Bearer $(cat ~/.dsh/.anti-to-dsh-token)" http://127.0.0.
 `defaultModel` 通过 `agentDefaultModel.currentSelection()` 读取，并以 1500ms 超时保护解析模型支持的 effort 档位；无法读取时为 `null`。
 `/health` 不受三态闸门影响，因此熔断状态下仍可探活。
 
+## 新增字段与路由（3.3.1）
+
+- `approval/asked` 摘要在 `id` / `toolName` / `callId` / `reason` 之外增加 `command`（字符串或 `null`）。取值顺序为 `command`、`arguments`、`input`、`toolInput`、`params` 的首个非空值；对象会 JSON 序列化并截断到 500 字符。事件本身没有参数时，按 `callId` 回填最近一次工具调用的参数预览。
+- `GET /sessions/:id/state` 的 `pendingInputs` 仍是数组，条目变为 `{ type: "approval"|"question"|"other", event, sessionId, id?, toolName?, callId?, command?, reason? }`。网关条目缺少审批详情时，用该会话最近一条未决 `approval/asked`（`approval/decided` 或 `turn/end` 后清除）补齐 `id` / `toolName` / `callId` / `command` / `reason`。
+- `POST /sessions/states` 请求体 `{ sessionIds?: string[], activeOnly?: boolean, active?: boolean }`。`active` 与 `activeOnly` 等价（任一为 `true` 即过滤）。`sessionIds` 为空且处于 active 过滤时返回所有 `running === true` 或带 `pendingInput` 的可见会话；两者都空时返回最近 20 个可见会话。结果始终按 `allowedWorkspaces` 过滤。`title` 回退顺序为 `state.title` → `s.title` → `s.projections.values.title`，仍空则为 `null`。响应 `{ ok: true, items: [{ sessionId, title, cwd, running, blank, cursor, pendingInput, pendingInputs }] }`；单个会话查询失败时该项为 `{ sessionId, error }`，不中断整批。
+- `POST /sessions` 保留 `agentPreset` / `permission` / `permissionMode`。传入 `permission` 时额外回显 `permissionRequested`（`String(permission)`）；传入 `agentPreset` 时额外回显 `presetRequested`（`String(agentPreset)`），与宿主返回值分开。
+- `GET /sessions/:id/stream` 在 `exitOnIdle=1` 时，实时 `approval/asked` 以及初始 `pendingInput` 含 `approval` 都以 `approval-required` 收尾，不再笼统返回 `input-required`。
+
 ## 版本
 
+- 3.3.1 — `POST /sessions/states` 同时识别 `active` 与 `activeOnly`；`title` 增加 `projections.values.title` 回退。`POST /sessions` 在保留 `agentPreset` / `permission` / `permissionMode` 的同时，额外回显 `permissionRequested` 与 `presetRequested`。
+- 3.3.0 — 审批摘要增加 `command` 预览与 `callId` 回填；`pendingInputs` 结构化并可补齐未决审批；新增只读放行的 `POST /sessions/states`；`POST /sessions` 成功设置权限时回显 `permissionMode`；事件流对未决审批返回 `approval-required`。兼容 DSH `0.3.0-rc.3` / `0.3.0-rc.4`。
 - 3.2.0 — `/health` 新增 `defaultModel` 与 `supportedEfforts`（1500ms 超时保护）；`setSessionModel` 对不支持的 effort 返回 `400 bridge/unsupported-effort` 并附 `supportedEfforts`；`POST /sessions` 在 effort 设置失败时仍返回 200（附 `model: null` 与 `modelWarning`）；Antigravity 侧 CLI/SKILL 同步升级到 3.2.0，新增 `--file/--delete-file`、`--diff-stat/--no-diff-stat`、`--max-reply-chars`、`--from-cursor`、`--exit-on-idle`、`status --compact`，`SKILL.md` 瘦身并拆出 `REFERENCE.md`。
 - 3.1.1 — 修复 v3.1.0 仅导出宿主 `Config` Schema 且缺少 `.volatile()` 导致 DSH `0.3.0-rc.2` 插件详情页无可视化配置表单的问题：补齐 `.volatile()` 热更新与 `capabilities.settingsForm` 自检；新增零构建浏览器半侧 `lib/client.js`（`dsh.client` + `plugins.bundle.config` / `plugins.row.config`）与内置同源设置路由 `GET/POST /api/anti-to-dsh-bridge/config`、`POST /api/anti-to-dsh-bridge/rotate-token`；修复 `/anti` 切换后在设置卡片切回默认模式的状态同步边界。
 - 3.1.0 — 导出 `Config` Schema 支持插件管理页可视化配置；新增会话级 `POST /sessions/:id/model`

@@ -221,7 +221,11 @@ class ReplayGuardTests(unittest.TestCase):
             self.assertIsNone(state.handle_event({"type": "tool/call", "seq": 4, "name": "read", "arguments": {}}, count_guard=True))
             self.assertEqual(state.handle_event({"type": "tool/call", "seq": 5, "name": "read", "arguments": {}}, count_guard=True), 3)
         out = buf.getvalue()
-        self.assertIn("续接：dsh-bridge watch sid-abc --from-cursor --exit-on-idle --summary", out)
+        self.assertIn(
+            f"续接：{dsh_bridge.bridge_invocation()} watch sid-abc --from-cursor 5 --exit-on-idle --summary",
+            out,
+        )
+        self.assertNotIn("续接：dsh-bridge watch", out)
 
     def test_stream_session_replay_not_counted(self):
         messages = [
@@ -242,7 +246,11 @@ class ReplayGuardTests(unittest.TestCase):
                 )
         self.assertEqual(code, 3)
         out = buf.getvalue()
-        self.assertIn("续接：dsh-bridge watch sid1 --from-cursor --exit-on-idle --summary", out)
+        self.assertIn(
+            f"续接：{dsh_bridge.bridge_invocation()} watch sid1 --from-cursor 7 --exit-on-idle --summary",
+            out,
+        )
+        self.assertIn("工具分布:", out)
 
     def test_stream_session_all_replay_returns_zero(self):
         messages = [
@@ -476,6 +484,670 @@ class ArgparseTests(unittest.TestCase):
         self.assertTrue(args.summary)
         self.assertEqual(args.text, "-")
         self.assertIs(args.func, dsh_bridge.cmd_run)
+
+    def test_tail_scope_heartbeat_and_xhigh(self):
+        args = self.parser.parse_args(["log", "sid1", "--tail", "4"])
+        self.assertEqual(args.limit, 4)
+        self.assertIs(args.func, dsh_bridge.cmd_log)
+        args = self.parser.parse_args(["new", "--effort", "xhigh"])
+        self.assertEqual(args.effort, "xhigh")
+        args = self.parser.parse_args(["send", "sid1", "hi"])
+        self.assertTrue(args.exit_on_approval)
+        self.assertEqual(args.heartbeat_tools, 15)
+        self.assertEqual(args.heartbeat_secs, 30)
+        self.assertEqual(args.diff_scope, "session")
+        self.assertFalse(args.pause_on_max_tools)
+        args = self.parser.parse_args([
+            "watch", "sid1", "--no-exit-on-approval", "--diff-scope", "repo",
+            "--heartbeat-tools", "0", "--heartbeat-secs", "0", "--pause-on-max-tools",
+        ])
+        self.assertFalse(args.exit_on_approval)
+        self.assertEqual(args.diff_scope, "repo")
+        self.assertEqual(args.heartbeat_tools, 0)
+        self.assertTrue(args.pause_on_max_tools)
+        self.assertIs(args.func, dsh_bridge.cmd_watch)
+        self.assertIs(self.parser.parse_args(["states", "--active"]).func, dsh_bridge.cmd_states)
+        self.assertIs(self.parser.parse_args(["preflight", "-C", "."]).func, dsh_bridge.cmd_preflight)
+
+
+class HttpAndTokenTests(unittest.TestCase):
+    def test_404_session_missing_is_not_upgrade_hint(self):
+        text = dsh_bridge.describe_http_error(404, "session/not-found", "gone")
+        self.assertIn("会话 ID 不存在或已被删除", text)
+        hinted = dsh_bridge.describe_http_error(404, None, "session not found")
+        self.assertIn("请核对完整 UUID", hinted)
+        other = dsh_bridge.describe_http_error(404, "not-found", "missing route")
+        self.assertIn("v3.3.0", other)
+        self.assertNotIn("会话 ID 不存在", other)
+
+    def test_read_token_permission_is_bridge_error(self):
+        with mock.patch.dict(dsh_bridge.os.environ, {"DSH_BRIDGE_TOKEN": ""}), \
+             mock.patch.object(type(dsh_bridge.TOKEN_FILE), "exists", return_value=True), \
+             mock.patch.object(type(dsh_bridge.TOKEN_FILE), "read_text", side_effect=PermissionError("denied")):
+            with self.assertRaises(dsh_bridge.BridgeError) as ctx:
+                dsh_bridge.read_token()
+        self.assertIn("无法读取 token 文件", str(ctx.exception))
+        self.assertIn("BypassSandbox: true", str(ctx.exception))
+
+    def test_configure_stdio_reconfigure_and_missing_method(self):
+        class Stream:
+            def __init__(self):
+                self.kwargs = None
+
+            def reconfigure(self, **kwargs):
+                self.kwargs = kwargs
+
+        stream = Stream()
+        dsh_bridge.configure_stdio(stream, stream)
+        self.assertEqual(stream.kwargs["encoding"], "utf-8")
+        self.assertEqual(stream.kwargs["errors"], "replace")
+        dsh_bridge.configure_stdio(object(), object())
+
+
+class ApprovalAndGuardTests(unittest.TestCase):
+    def test_approval_line_clips_command_and_exits_4(self):
+        state = dsh_bridge.SummaryState(sid="sid1")
+        command = "echo " + ("x" * 400)
+        code, out = capture_stdout(lambda: state.handle_event({
+            "type": "approval/asked",
+            "seq": 2,
+            "id": "a1",
+            "toolName": "pwsh",
+            "command": command,
+        }))
+        self.assertEqual(code, 4)
+        self.assertIn("command=echo ", out)
+        self.assertNotIn("x" * 400, out)
+        self.assertLessEqual(len(dsh_bridge.clip_text(command, 300)), 301)
+
+    def test_no_exit_on_approval(self):
+        state = dsh_bridge.SummaryState(exit_on_approval=False, sid="sid1")
+        code, out = capture_stdout(lambda: state.handle_event({
+            "type": "approval/asked", "seq": 1, "id": "a", "toolName": "read", "command": "noop",
+        }))
+        self.assertIsNone(code)
+        self.assertIn("command=noop", out)
+
+    def test_consecutive_error_steps_not_each_tool(self):
+        state = dsh_bridge.SummaryState(max_errors=2, sid="sid1")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertIsNone(state.handle_event({"type": "tool/call", "seq": 1, "name": "read", "arguments": {}}))
+            self.assertIsNone(state.handle_event({"type": "tool/call", "seq": 2, "name": "read", "arguments": {}}))
+            self.assertIsNone(state.handle_event({"type": "tool/result", "seq": 3, "name": "read", "error": "e1"}))
+            self.assertIsNone(state.handle_event({"type": "tool/result", "seq": 4, "name": "read", "error": "e2"}))
+            self.assertEqual(state.consecutive_errors, 1)
+            self.assertIsNone(state.handle_event({"type": "tool/call", "seq": 5, "name": "read", "arguments": {}}))
+            self.assertIsNone(state.handle_event({"type": "tool/result", "seq": 6, "name": "read", "output": "ok"}))
+            self.assertEqual(state.consecutive_errors, 0)
+            self.assertIsNone(state.handle_event({"type": "tool/call", "seq": 7, "name": "read", "arguments": {}}))
+            self.assertIsNone(state.handle_event({"type": "tool/result", "seq": 8, "name": "read", "error": "again"}))
+            self.assertEqual(state.consecutive_errors, 1)
+            code = state.handle_event({"type": "tool/call", "seq": 9, "name": "read", "arguments": {}})
+            self.assertIsNone(code)
+            code = state.handle_event({"type": "tool/result", "seq": 10, "name": "read", "error": "stop"})
+        self.assertEqual(code, 2)
+        self.assertIn("出错步骤", buf.getvalue())
+
+    def test_sandbox_failure_exits_immediately(self):
+        state = dsh_bridge.SummaryState(max_errors=0, sid="sid1")
+        code, out = capture_stdout(lambda: state.handle_event({
+            "type": "tool/result", "seq": 1, "name": "pwsh", "error": "SANDBOX_PREPARATION_FAILED",
+        }))
+        self.assertEqual(code, 2)
+        self.assertIn("SANDBOX_PREPARATION_FAILED", out)
+
+    def test_max_tools_prints_distribution_and_real_invocation(self):
+        state = dsh_bridge.SummaryState(max_tools=1, sid="sid-z")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertIsNone(state.handle_event({"type": "tool/call", "seq": 1, "name": "read", "arguments": {}}))
+            code = state.handle_event({"type": "tool/call", "seq": 2, "name": "edit", "arguments": {}})
+        self.assertEqual(code, 3)
+        out = buf.getvalue()
+        self.assertIn("工具分布:", out)
+        self.assertIn("read=1", out)
+        self.assertIn("edit=1", out)
+        self.assertIn("已改文件数:", out)
+        self.assertIn(dsh_bridge.bridge_invocation(), out)
+
+    def test_compress_line_and_heartbeat(self):
+        state = dsh_bridge.SummaryState(summary_heartbeat=True, heartbeat_tools=1, heartbeat_secs=0, sid="sid1")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            state.handle_event({"type": "tool/call", "seq": 2, "name": "compress", "arguments": {}})
+        out = buf.getvalue()
+        self.assertIn("🗜️ [上下文压缩] seq=#2", out)
+        self.assertIn("⏱️ [进度]", out)
+        self.assertIn("step=", out)
+        self.assertIn("cursor=", out)
+
+    def test_modified_path_alias_dedupes(self):
+        state = dsh_bridge.SummaryState(cwd="X:/repo", sid="sid1")
+        self.assertEqual(state.remember_modified("X:/repo/src/foo.cpp"), "src/foo.cpp")
+        self.assertIsNone(state.remember_modified("src/foo.cpp"))
+        self.assertEqual(state.modified_files, ["src/foo.cpp"])
+
+
+class StreamExitTests(unittest.TestCase):
+    def _run(self, messages, **kwargs):
+        params = dict(
+            exit_on_idle=True, since=-1, verbose=False, as_json=False,
+            summary=False, diff_stat=False,
+        )
+        params.update(kwargs)
+        with mock.patch.object(dsh_bridge, "read_token", return_value="tok"), \
+             mock.patch.object(dsh_bridge.urllib.request, "urlopen", return_value=FakeResponse(_ndjson(messages))):
+            return capture_stdout(lambda: dsh_bridge.stream_session("http://127.0.0.1:1", "sid1", **params))
+
+    def test_bridge_done_approval_and_question(self):
+        code, out = self._run([{"type": "bridge/done", "reason": "approval-required"}])
+        self.assertEqual(code, 4)
+        self.assertIn("reason=approval-required", out)
+        code, out = self._run([{"type": "bridge/done", "reason": "question-required"}])
+        self.assertEqual(code, 5)
+        self.assertIn("正在提问", out)
+
+    def test_live_approval_exits_4(self):
+        code, out = self._run([{
+            "type": "session/event",
+            "event": {"type": "approval/asked", "seq": 1, "id": "a", "toolName": "pwsh", "command": "echo hi"},
+        }])
+        self.assertEqual(code, 4)
+        self.assertIn("command=echo hi", out)
+
+    def test_turn_end_error_and_aborted(self):
+        error_msgs = [
+            {"type": "session/event", "event": {"type": "turn/end", "turn": 1, "seq": 1, "reason": {"kind": "error"}}},
+            {"type": "bridge/done", "reason": "idle"},
+        ]
+        code, _ = self._run(error_msgs)
+        self.assertEqual(code, 6)
+        aborted = [
+            {"type": "session/event", "event": {"type": "turn/end", "turn": 1, "seq": 1, "reason": {"kind": "aborted"}}},
+            {"type": "bridge/done", "reason": "completed"},
+        ]
+        code, _ = self._run(aborted)
+        self.assertEqual(code, 7)
+
+    def test_pause_on_max_tools_cancels(self):
+        messages = [
+            {"type": "bridge/ready", "state": {"running": True, "cursor": 0}},
+            {"type": "session/event", "event": {"type": "tool/call", "seq": 1, "name": "read", "arguments": {}}},
+            {"type": "session/event", "event": {"type": "tool/call", "seq": 2, "name": "edit", "arguments": {}}},
+        ]
+        calls = []
+
+        def fake(url, method, path, body=None, timeout=120):
+            calls.append((method, path, body))
+            return {}
+
+        with mock.patch.object(dsh_bridge, "api_request", side_effect=fake):
+            code, out = self._run(messages, max_tools=1, pause_on_max_tools=True)
+        self.assertEqual(code, 3)
+        self.assertIn("工具分布:", out)
+        self.assertTrue(any(method == "POST" and str(path).endswith("/cancel") for method, path, _body in calls))
+
+
+class CommandAndDiffTests(unittest.TestCase):
+    def test_cmd_error_kind_returns_1(self):
+        args = argparse.Namespace(url="http://x", sid="sid1", command_parts=["permission", "read-only"])
+
+        def fake(url, method, path, body=None, timeout=120):
+            return {"outcome": {"result": {"kind": "error", "text": "no"}}}
+
+        with mock.patch.object(dsh_bridge, "api_request", side_effect=fake):
+            code, out = capture_stdout(lambda: dsh_bridge.cmd_cmd(args))
+        self.assertEqual(code, 1)
+        self.assertIn("error", out)
+        with mock.patch.object(dsh_bridge, "api_request", return_value={"outcome": {"result": {"kind": "ok"}}}), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(dsh_bridge.cmd_cmd(args), 0)
+
+    def test_cmd_new_prints_permission(self):
+        args = argparse.Namespace(
+            url="http://x", cwd="/tmp", preset=None, title=None,
+            permission="workspace-write", effort=None, json=False,
+        )
+
+        def fake(url, method, path, body=None, timeout=120):
+            return {"sessionId": "sid-new", "workspaceId": "w", "cwd": "/tmp"}
+
+        with mock.patch.object(dsh_bridge, "api_request", side_effect=fake):
+            _, out = capture_stdout(lambda: dsh_bridge.cmd_new(args))
+        self.assertIn("permissionRequested: workspace-write", out)
+        self.assertNotIn("permissionApplied", out)
+        self.assertNotIn("permissionMode", out)
+        self.assertNotIn("permission: workspace-write", out)
+
+    def test_effort_uses_health_cache_without_error_roundtrip(self):
+        saved = dict(dsh_bridge._HEALTH_EFFORTS)
+        calls = []
+
+        def fake(url, method, path, body=None, timeout=120):
+            calls.append(body)
+            return {"ok": True}
+
+        try:
+            dsh_bridge._HEALTH_EFFORTS.clear()
+            dsh_bridge._HEALTH_EFFORTS["http://x"] = ["off", "low", "medium"]
+            with mock.patch.object(dsh_bridge, "api_request", side_effect=fake):
+                applied, out = capture_stdout(lambda: dsh_bridge.apply_effort_with_fallback("http://x", "sid1", "xhigh"))
+        finally:
+            dsh_bridge._HEALTH_EFFORTS.clear()
+            dsh_bridge._HEALTH_EFFORTS.update(saved)
+        self.assertEqual(applied, "medium")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0], {"reasoningEffort": "medium"})
+        self.assertIn("已自动降级为 medium", out)
+
+    def test_states_falls_back_when_batch_route_is_404(self):
+        parser = dsh_bridge.build_parser()
+        args = parser.parse_args(["states", "--active"])
+
+        def fake(url, method, path, body=None, timeout=120):
+            if path == "/sessions/states":
+                raise dsh_bridge.BridgeError("missing", status=404, code="not-found")
+            if path == "/sessions":
+                return {"items": [{"sessionId": "sid-a", "running": True, "title": "Hello"}]}
+            if path.endswith("/state"):
+                return {"state": {"running": True, "cursor": 9, "pendingInputs": ["ask"]}}
+            raise AssertionError(path)
+
+        with mock.patch.object(dsh_bridge, "api_request", side_effect=fake):
+            code, out = capture_stdout(lambda: dsh_bridge.cmd_states(args))
+        self.assertEqual(code, 0)
+        self.assertIn("sid-a", out)
+        self.assertIn("运行中", out)
+        self.assertIn("9", out)
+
+    def test_preflight_table(self):
+        parser = dsh_bridge.build_parser()
+
+        def fake_api(url, method, path, body=None, timeout=120):
+            self.assertEqual(path, "/health")
+            return {"mode": "readonly", "allowedWorkspaces": ["/work"], "supportedEfforts": ["low"]}
+
+        def fake_run(args, **kwargs):
+            cp = mock.Mock()
+            cp.stderr = ""
+            if "--verify" in args:
+                cp.returncode = 1
+                cp.stdout = ""
+            else:
+                cp.returncode = 0
+                cp.stdout = "true\n"
+            return cp
+
+        with tempfile.TemporaryDirectory() as td:
+            args = parser.parse_args(["preflight", "-C", td])
+            with mock.patch.object(dsh_bridge, "api_request", side_effect=fake_api), \
+                 mock.patch.object(dsh_bridge.subprocess, "run", side_effect=fake_run):
+                code, out = capture_stdout(lambda: dsh_bridge.cmd_preflight(args))
+        self.assertEqual(code, 0)
+        self.assertIn("在线", out)
+        self.assertIn("readonly", out)
+        self.assertIn("1 条", out)
+        self.assertIn("HEAD", out)
+        self.assertIn("无", out)
+
+    def test_no_head_does_not_mark_preexisting_untracked(self):
+        with tempfile.TemporaryDirectory() as td:
+            tracker = dsh_bridge.DiffStatTracker("http://x", "sid", scope="session")
+            tracker.available = True
+            tracker.cwd = td
+            tracker.git_root = td
+            tracker.has_head = False
+            tracker.baseline = {"?? old.txt"}
+            tracker.baseline_untracked = {"old.txt"}
+            tracker.regex_paths = ["old.txt", "new.txt"]
+
+            def fake(_args):
+                cp = mock.Mock()
+                cp.returncode = 0
+                cp.stdout = "?? old.txt\n?? new.txt\n"
+                cp.stderr = ""
+                return cp
+
+            with mock.patch.object(tracker, "_run_git", side_effect=fake):
+                _, out = capture_stdout(lambda: tracker.on_turn_end())
+        self.assertIn("+ 新增: new.txt", out)
+        self.assertNotIn("+ 新增: old.txt", out)
+
+    def test_fallback_lists_recorded_files_without_git(self):
+        tracker = dsh_bridge.DiffStatTracker("http://x", "sid", scope="repo", modified_provider=lambda: ["a.py"])
+        tracker.available = False
+        _, out = capture_stdout(lambda: tracker.on_turn_end())
+        self.assertIn("无 Git 兜底", out)
+        self.assertIn("a.py", out)
+
+
+class Contract331Tests(unittest.TestCase):
+    def test_cli_version_and_cmd_errorlevel(self):
+        self.assertEqual(dsh_bridge.CLI_VERSION, "3.3.1")
+        cmd = (MAIN_PATH.with_name("dsh-bridge.cmd")).read_text(encoding="ascii")
+        self.assertEqual(cmd.count('set "EC=%ERRORLEVEL%"'), 3)
+        self.assertEqual(cmd.count("endlocal & exit /b %EC%"), 3)
+
+    def test_cmd_new_separates_requested_and_applied(self):
+        args = argparse.Namespace(
+            url="http://x", cwd="/tmp", preset="code", title=None,
+            permission="workspace-write", effort=None, json=False,
+        )
+
+        def fake(url, method, path, body=None, timeout=120):
+            return {
+                "sessionId": "sid-new",
+                "workspaceId": "w",
+                "cwd": "/tmp",
+                "agentPreset": "standard",
+                "permission": {"outcome": {"result": {"text": "read-only"}}},
+            }
+
+        with mock.patch.object(dsh_bridge, "api_request", side_effect=fake):
+            _, out = capture_stdout(lambda: dsh_bridge.cmd_new(args))
+        self.assertIn("presetRequested: code", out)
+        self.assertIn("presetApplied(host): standard", out)
+        self.assertIn("permissionRequested: workspace-write", out)
+        self.assertIn("permissionApplied: read-only", out)
+        self.assertNotIn("permissionMode", out)
+        self.assertNotIn("permission: workspace-write", out)
+
+    def test_heartbeat_dedup_backoff_and_business_reset(self):
+        clock = {"t": 1000.0}
+
+        def now():
+            return clock["t"]
+
+        with mock.patch.object(dsh_bridge.time, "monotonic", now):
+            state = dsh_bridge.SummaryState(
+                summary_heartbeat=True, heartbeat_tools=0, heartbeat_secs=10, sid="sid1",
+            )
+            self.assertEqual(state.heartbeat_interval, 10)
+            clock["t"] = 1010.0
+            _, out1 = capture_stdout(state.maybe_heartbeat)
+            self.assertIn("⏱️ [进度] step=0 tools=0", out1)
+            self.assertNotIn("等待模型", out1)
+            self.assertEqual(state.last_output_time, 1000.0)
+            self.assertEqual(state.heartbeat_interval, 10)
+            clock["t"] = 1015.0
+            _, out2 = capture_stdout(state.maybe_heartbeat)
+            self.assertEqual(out2, "")
+            clock["t"] = 1020.0
+            _, out3 = capture_stdout(state.maybe_heartbeat)
+            self.assertIn("⏱️ [等待模型] idle=10s", out3)
+            self.assertEqual(state.heartbeat_interval, 20)
+            clock["t"] = 1040.0
+            _, out4 = capture_stdout(state.maybe_heartbeat)
+            self.assertIn("idle=30s", out4)
+            self.assertEqual(state.heartbeat_interval, 40)
+            state.heartbeat_interval = 80
+            state.last_heartbeat_time = clock["t"]
+            clock["t"] = 1120.0
+            _, out5 = capture_stdout(state.maybe_heartbeat)
+            self.assertIn("等待模型", out5)
+            self.assertEqual(state.heartbeat_interval, 120)
+            state._out("正文")
+            self.assertEqual(state.heartbeat_interval, 10)
+
+    def test_heartbeat_signature_change_resets_interval(self):
+        clock = {"t": 1000.0}
+        with mock.patch.object(dsh_bridge.time, "monotonic", lambda: clock["t"]):
+            state = dsh_bridge.SummaryState(
+                summary_heartbeat=True, heartbeat_tools=1, heartbeat_secs=10, sid="sid1",
+            )
+            state.step = 1
+            state.tool_counts["read"] = 1
+            state.tools_since_output = 1
+            state._hb_sig = state._heartbeat_sig()
+            state.last_heartbeat_time = 1000.0
+            state.heartbeat_interval = 80
+            state.idle_since = 1000.0
+            clock["t"] = 1080.0
+            state.step = 2
+            _, out = capture_stdout(state.maybe_heartbeat)
+        self.assertIn("⏱️ [进度]", out)
+        self.assertNotIn("等待模型", out)
+        self.assertEqual(state.heartbeat_interval, 10)
+        self.assertEqual(state.idle_since, 1080.0)
+
+    def test_turn_snapshot_identical_skip_and_no_index_diff(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "a.txt"
+            path.write_bytes(b"old")
+            tracker = dsh_bridge.DiffStatTracker("http://x", "sid", scope="session")
+            tracker.available = True
+            tracker.cwd = td
+            tracker.git_root = td
+            tracker.has_head = True
+            calls = []
+
+            def fake(args):
+                calls.append(list(args))
+                cp = mock.Mock()
+                cp.stderr = ""
+                if "status" in args:
+                    cp.returncode = 0
+                    cp.stdout = ""
+                    return cp
+                if "--no-index" in args:
+                    cp.returncode = 1
+                    tmp = args[args.index("--") + 1]
+                    cp.stdout = f" {tmp} | 1 +-\n"
+                    return cp
+                cp.returncode = 0
+                cp.stdout = ""
+                return cp
+
+            tracker.note_tool_call("write", {"file_path": "a.txt"})
+            self.assertEqual(tracker.turn_snapshots.get("a.txt"), b"old")
+            with mock.patch.object(tracker, "_run_git", side_effect=fake):
+                _, same = capture_stdout(tracker.on_turn_end)
+            self.assertFalse(any("--no-index" in c for c in calls))
+            self.assertNotIn("a.txt", same)
+            self.assertEqual(tracker.turn_snapshots, {})
+            calls.clear()
+            path.write_bytes(b"old")
+            tracker.note_tool_call("write", {"file_path": "a.txt"})
+            path.write_bytes(b"new")
+            with mock.patch.object(tracker, "_run_git", side_effect=fake):
+                _, changed = capture_stdout(tracker.on_turn_end)
+            self.assertTrue(any("--no-index" in c for c in calls))
+            self.assertIn("a.txt", changed)
+            self.assertNotIn("dsh-snap-", changed)
+            self.assertNotIn("不可用", changed)
+            self.assertEqual(tracker.turn_snapshots, {})
+            self.assertEqual(tracker._tmp_files, [])
+
+    def test_snapshot_new_and_hidden_dotfile(self):
+        with tempfile.TemporaryDirectory() as td:
+            tracker = dsh_bridge.DiffStatTracker("http://x", "sid", scope="session")
+            tracker.available = True
+            tracker.cwd = td
+            tracker.git_root = td
+            tracker.has_head = True
+
+            def fake(args):
+                cp = mock.Mock()
+                cp.returncode = 0
+                cp.stderr = ""
+                cp.stdout = "?? fresh.txt\n?? .env\n" if "status" in args else ""
+                return cp
+
+            tracker.note_tool_call("write", {"file_path": "fresh.txt"})
+            tracker.note_tool_call("write", {"file_path": ".env"})
+            self.assertIsNone(tracker.turn_snapshots.get("fresh.txt"))
+            self.assertIsNone(tracker.turn_snapshots.get(".env"))
+            (Path(td) / "fresh.txt").write_text("x", encoding="utf-8")
+            (Path(td) / ".env").write_text("K=1", encoding="utf-8")
+            with mock.patch.object(tracker, "_run_git", side_effect=fake):
+                _, out = capture_stdout(tracker.on_turn_end)
+        self.assertEqual(out.count("+ 新增: fresh.txt"), 1)
+        self.assertEqual(out.count("+ 新增: .env"), 1)
+        self.assertEqual(out.count("⚠️ [隐藏文件] 检测到未跟踪点文件: .env（审校清单，勿误提交）"), 1)
+
+    def test_oversize_snapshot_falls_back_to_index_stat(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "a.txt"
+            path.write_bytes(b"12345")
+            tracker = dsh_bridge.DiffStatTracker("http://x", "sid", scope="session")
+            tracker.available = True
+            tracker.cwd = td
+            tracker.git_root = td
+            tracker.has_head = True
+            tracker.snap_file_max = 4
+            calls = []
+
+            def fake(args):
+                calls.append(list(args))
+                cp = mock.Mock()
+                cp.returncode = 0
+                cp.stderr = ""
+                if "status" in args:
+                    cp.stdout = ""
+                elif "--no-index" in args:
+                    raise AssertionError(args)
+                else:
+                    cp.stdout = " a.txt | 1 +\n"
+                return cp
+
+            tracker.note_tool_call("write", {"file_path": "a.txt"})
+            snap = tracker.turn_snapshots.get("a.txt")
+            self.assertIsInstance(snap, str)
+            self.assertTrue(snap.startswith("sha256:"))
+            path.write_bytes(b"123456")
+            with mock.patch.object(tracker, "_run_git", side_effect=fake):
+                _, out = capture_stdout(tracker.on_turn_end)
+        self.assertIn("a.txt | 1 + (相对index)", out)
+        self.assertFalse(any("--no-index" in c for c in calls))
+
+    def test_reattach_title_and_stream_banner(self):
+        state = dsh_bridge.SummaryState(sid="sid1", reattached_from_cursor=401)
+        state.remember_modified("a.py")
+        _, out = capture_stdout(lambda: state.handle_event({
+            "type": "turn/end", "turn": 1, "seq": 9, "reason": {"kind": "finished"},
+        }))
+        self.assertIn("📝 断点后修改文件 (1, cursor>401):", out)
+        messages = [{"type": "bridge/ready", "state": {"running": True, "cursor": 3}}]
+        with mock.patch.object(dsh_bridge, "read_token", return_value="tok"), \
+             mock.patch.object(dsh_bridge.urllib.request, "urlopen", return_value=FakeResponse(_ndjson(messages))):
+            _, banner = capture_stdout(lambda: dsh_bridge.stream_session(
+                "http://127.0.0.1:1", "sid1", exit_on_idle=True, since=3,
+                verbose=False, as_json=False, summary=False, diff_stat=False,
+                reattached_from_cursor=3,
+            ))
+        self.assertIn("（重挂：仅统计 cursor>3 之后）", banner)
+
+    def test_states_posts_active_only(self):
+        parser = dsh_bridge.build_parser()
+        args = parser.parse_args(["states", "--active", "sid-a"])
+        seen = {}
+
+        def fake(url, method, path, body=None, timeout=120):
+            seen["body"] = body
+            return {"items": []}
+
+        with mock.patch.object(dsh_bridge, "api_request", side_effect=fake):
+            code, _out = capture_stdout(lambda: dsh_bridge.cmd_states(args))
+        self.assertEqual(code, 0)
+        self.assertEqual(seen["body"], {"sessionIds": ["sid-a"], "activeOnly": True})
+
+    def test_from_cursor_spellings_and_watch_since(self):
+        parser = dsh_bridge.build_parser()
+        cases = [
+            (["watch", "sid1", "--from-cursor"], "auto"),
+            (["watch", "--from-cursor", "sid1"], "auto"),
+            (["watch", "--from-cursor", "401", "sid1"], "401"),
+            (["watch", "sid1", "--from-cursor", "401"], "401"),
+            (["watch", "sid1", "--from-cursor=401"], "401"),
+            (["watch", "--from-cursor=auto", "sid1"], "auto"),
+        ]
+        for argv, expected in cases:
+            args = parser.parse_args(dsh_bridge.normalize_watch_from_cursor(argv))
+            self.assertEqual(args.sid, "sid1")
+            self.assertEqual(args.from_cursor, expected)
+
+        explicit = parser.parse_args(dsh_bridge.normalize_watch_from_cursor(
+            ["watch", "sid1", "--from-cursor", "401"]
+        ))
+        with mock.patch.object(dsh_bridge, "api_request") as api, \
+             mock.patch.object(dsh_bridge, "stream_session", return_value=0) as stream:
+            self.assertEqual(dsh_bridge.cmd_watch(explicit), 0)
+        api.assert_not_called()
+        self.assertEqual(stream.call_args.kwargs["since"], 401)
+        self.assertEqual(stream.call_args.kwargs["reattached_from_cursor"], 401)
+
+        auto = parser.parse_args(dsh_bridge.normalize_watch_from_cursor(["watch", "--from-cursor", "sid1"]))
+
+        def fake_state(url, method, path, body=None, timeout=120):
+            return {"state": {"cursor": 12, "running": True}}
+
+        with mock.patch.object(dsh_bridge, "api_request", side_effect=fake_state) as api, \
+             mock.patch.object(dsh_bridge, "stream_session", return_value=0) as stream:
+            self.assertEqual(dsh_bridge.cmd_watch(auto), 0)
+        api.assert_called()
+        self.assertEqual(stream.call_args.kwargs["since"], 12)
+        self.assertEqual(stream.call_args.kwargs["reattached_from_cursor"], 12)
+
+    def _soft_step(self, state, seq, text="FS_AMBIGUOUS_EDIT", field="error"):
+        state.handle_event({"type": "tool/call", "seq": seq, "name": "edit", "arguments": {}})
+        ev = {"type": "tool/result", "seq": seq + 1, "name": "edit"}
+        ev[field] = text
+        return state.handle_event(ev)
+
+    def test_ambiguous_edit_is_soft_until_threshold(self):
+        state = dsh_bridge.SummaryState(max_errors=2, sid="sid-soft")
+        code, out = capture_stdout(lambda: self._soft_step(state, 1, field="output"))
+        self.assertIsNone(code)
+        self.assertEqual(state.consecutive_errors, 0)
+        self.assertEqual(state.consecutive_soft_errors, 1)
+        self.assertIn("ℹ️ [可自愈重试] 局部编辑未唯一匹配 (FS_AMBIGUOUS_EDIT)", out)
+        self.assertIn("连续软错误 1 次", out)
+        _, cleared = capture_stdout(lambda: (
+            state.handle_event({"type": "tool/call", "seq": 10, "name": "read", "arguments": {}}),
+            state.handle_event({"type": "tool/result", "seq": 11, "name": "read", "output": "ok"}),
+        ))
+        self.assertEqual(state.consecutive_soft_errors, 0)
+        codes = []
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            for n in range(4):
+                codes.append(self._soft_step(state, 20 + n * 2))
+        self.assertEqual(codes[:3], [None, None, None])
+        self.assertEqual(codes[3], 2)
+        self.assertEqual(state.consecutive_errors, 0)
+        text = buf.getvalue()
+        self.assertIn("连续软错误 4 次", text)
+        self.assertIn("请先用 state 确认是否已自愈，确认卡住再用 --steer 介入纠偏。", text)
+
+    def test_hard_max_errors_wording(self):
+        state = dsh_bridge.SummaryState(max_errors=1, sid="sid-hard")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            state.handle_event({"type": "tool/call", "seq": 1, "name": "read", "arguments": {}})
+            code = state.handle_event({"type": "tool/result", "seq": 2, "name": "read", "error": "boom"})
+        self.assertEqual(code, 2)
+        out = buf.getvalue()
+        self.assertIn("出错步骤", out)
+        self.assertIn("请先用 state 确认是否已自愈，确认卡住再用 --steer 介入纠偏。", out)
+        self.assertNotIn("请立即用 --steer 介入纠偏", out)
+        self.assertIn("--from-cursor 2", out)
+
+    def test_non_summary_stream_counts_soft_error(self):
+        messages = [
+            {"type": "bridge/ready", "state": {"running": True, "cursor": 0}},
+            {"type": "session/event", "event": {"type": "tool/call", "seq": 1, "name": "edit", "arguments": {}}},
+            {"type": "session/event", "event": {"type": "tool/result", "seq": 2, "name": "edit", "error": "FS_AMBIGUOUS_EDIT"}},
+        ]
+        with mock.patch.object(dsh_bridge, "read_token", return_value="tok"), \
+             mock.patch.object(dsh_bridge.urllib.request, "urlopen", return_value=FakeResponse(_ndjson(messages))):
+            code, out = capture_stdout(lambda: dsh_bridge.stream_session(
+                "http://127.0.0.1:1", "sid1", exit_on_idle=True, since=-1,
+                verbose=False, as_json=False, summary=False, max_errors=2, diff_stat=False,
+            ))
+        self.assertEqual(code, 0)
+        self.assertIn("可自愈重试", out)
+        self.assertIn("连续软错误 1 次", out)
 
 
 if __name__ == "__main__":

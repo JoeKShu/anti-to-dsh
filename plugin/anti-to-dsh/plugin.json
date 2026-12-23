@@ -1,7 +1,7 @@
 {
   "name": "anti-to-dsh",
-  "version": "3.2.0",
-  "description": "Enable Antigravity to orchestrate, supervise, steer live, and independently audit DeepSeek Harness Desktop (DSH v0.2.2+) through the native anti-to-dsh-bridge Cordis plugin and the fully self-contained dsh-bridge CLI bundled in skills/dsh-supervisor/scripts/. Supports the /anti gate console (full | readonly | paused), workspace allow-list, operation audit log, dynamic per-session reasoning-effort/model control, compact supervision summaries with abnormal early-exit guardrails, and a strict no-silent-fallback policy toward dsh headless.",
+  "version": "3.3.1",
+  "description": "Enable Antigravity to orchestrate, supervise, steer live, and independently audit DeepSeek Harness Desktop (DSH v0.2.2+) through the native anti-to-dsh-bridge Cordis plugin and the fully self-contained dsh-bridge CLI bundled in skills/dsh-supervisor/scripts/. v3.3.1 documents D13-D22: PS 5.1 exit codes, preset/permission echo, heartbeat backoff, turn snapshots, --from-cursor [N], FS_AMBIGUOUS_EDIT grace, frozen headers, host edit locks, and hidden-dotfile review.",
   "keywords": [
     "antigravity",
     "deepseek-harness",

@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
-    从 DSH 桌面版干净卸载 anti-to-dsh-bridge 插件（v3.2.0，保留其他所有配置）。
+    从 DSH 桌面版干净卸载 anti-to-dsh-bridge 插件（v3.3.1，保留其他所有配置）。
 
-    v3.2.0：同步双侧版本号与 v3.2.0 文档说明，兼容 Config Schema 与会话级 model 路由。
+    v3.3.1：同步双侧版本号与 v3.3.1 文档说明；不改卸载逻辑。
 
 .DESCRIPTION
     依次处理：

@@ -1,18 +1,17 @@
 ﻿<#
 .SYNOPSIS
-    一键安装 Antigravity <-> DeepSeek Harness v3.2.0 双向标准插件套件（通用版）。
+    一键安装 Antigravity <-> DeepSeek Harness v3.3.1 双向标准插件套件（通用版）。
 
-    A) DSH 侧  标准 Bundle anti-to-dsh-bridge v3.2.0（零第三方依赖的 Cordis 插件，
+    A) DSH 侧  标准 Bundle anti-to-dsh-bridge v3.3.1（零第三方依赖的 Cordis 插件，
                127.0.0.1:3089 + 本地随机 Bearer Token）
                - 三态闸门 full | readonly | paused（持久化到 ~/.dsh/.anti-to-dsh-control.json）
                - 原生 /anti 聊天框命令、工作区白名单、操作审计日志、瞬断热关闭
-    B) Antigravity 侧  标准 Plugin anti-to-dsh v3.2.0（完全自包含，内置 dsh-bridge CLI）
+    B) Antigravity 侧  标准 Plugin anti-to-dsh v3.3.1（完全自包含，内置 dsh-bridge CLI）
                - 默认安装到 %USERPROFILE%\.gemini\config\plugins\anti-to-dsh
                - 自动清理旧版松散 Skill（%USERPROFILE%\.agents\skills\dsh-supervisor）
 
-    v3.2.0 变更：插件导出 Config Schema（可视化配置表单）、会话级思考强度/模型切换、
-    人机并发礼让（409 bridge/session-busy）、ask_user_question 实时捕获、health 宿主自检增强；
-    CLI 新增 --effort / --queue / --summary / --max-errors / --max-tools / model 子命令。
+    v3.3.1 变更：分层 --max-tools、退出码 0..7、preflight、states --active、
+    心跳监督、xhigh effort；不改本脚本的安装逻辑。
 
 .DESCRIPTION
     默认走零联网秒装：
@@ -77,7 +76,7 @@ $NodeModulesDst = Join-Path $ProfileDir "node_modules\anti-to-dsh-bridge"
 $LocalBin = Join-Path $env:USERPROFILE ".local\bin"
 $LegacyPatchPattern = "(?ms)\r?\n- insert:\r?\n\s+- id: (?:anti-to-dsh-bridge|agy-bridge)\b.*?(?=(\r?\n- |\z))"
 
-Write-Host "=== Antigravity <-> DeepSeek Harness v3.2.0 Installer ===" -ForegroundColor Cyan
+Write-Host "=== Antigravity <-> DeepSeek Harness v3.3.1 Installer ===" -ForegroundColor Cyan
 Write-Host "工作区: $Root"
 Write-Host "DSH_HOME: $DshHome"
 
@@ -394,7 +393,7 @@ if ($Mode -eq "plugin") {
     if (Test-Path $destPlugin) { Remove-Item -Recurse -Force $destPlugin }
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destPlugin) | Out-Null
     Copy-Item -Recurse -Force $AgyPluginSrc $destPlugin
-    Write-Host "[OK] 已安装标准 Antigravity Plugin v3.2.0: $destPlugin" -ForegroundColor Green
+    Write-Host "[OK] 已安装标准 Antigravity Plugin v3.3.1: $destPlugin" -ForegroundColor Green
     Write-Host "     内嵌 CLI: $(Join-Path $destPlugin 'skills\dsh-supervisor\scripts\dsh-bridge.cmd')" -ForegroundColor DarkGray
 
     # 清理旧版松散 Skill，避免同名 dsh-supervisor 双份加载

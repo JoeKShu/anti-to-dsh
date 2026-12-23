@@ -9,7 +9,7 @@ export const name = "anti-to-dsh-bridge";
 export const inject = ["sessionController", "workspaceController"];
 
 export const PLUGIN_ID = "anti-to-dsh-bridge";
-export const PLUGIN_VERSION = "3.2.0";
+export const PLUGIN_VERSION = "3.3.1";
 
 export const Config = z.object({
   mode: z
@@ -46,6 +46,8 @@ const DEFAULT_PORT = 3089;
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 const MAX_AUDIT_BYTES = 5 * 1024 * 1024;
 const SUMMARY_LIMIT = 240;
+const COMMAND_PREVIEW_LIMIT = 500;
+const RECENT_CALLS_MAX = 256;
 const CWD_CACHE_TTL_MS = 3000;
 const CWD_CACHE_MAX = 512;
 
@@ -218,6 +220,78 @@ function pendingHasQuestion(pending) {
   }
 }
 
+function pendingHasApproval(pending) {
+  if (!pending) return false;
+  try {
+    return JSON.stringify(pending).toLowerCase().includes("approval");
+  } catch {
+    return false;
+  }
+}
+
+/** callId -> { name, command }，供 approval/asked 自身不带参数时回填 command。 */
+const recentCalls = new Map();
+/** sessionId -> 最近一条尚未 approval/decided 或 turn/end 的 approval/asked。 */
+const pendingApprovals = new Map();
+
+function firstPreviewSource(...values) {
+  for (const value of values) {
+    if (value === undefined || value === null) continue;
+    if (typeof value === "string" && !value.trim()) continue;
+    return value;
+  }
+  return undefined;
+}
+
+function previewCommand(value) {
+  if (value === undefined || value === null) return null;
+  let text;
+  if (typeof value === "string") text = value;
+  else {
+    try {
+      text = JSON.stringify(value);
+    } catch {
+      text = String(value);
+    }
+  }
+  if (typeof text !== "string") return null;
+  const flat = text.trim();
+  if (!flat) return null;
+  return flat.length > COMMAND_PREVIEW_LIMIT ? flat.slice(0, COMMAND_PREVIEW_LIMIT) : flat;
+}
+
+function rememberCall(callId, name, command) {
+  if (callId === undefined || callId === null || callId === "") return;
+  const key = String(callId);
+  if (recentCalls.has(key)) recentCalls.delete(key);
+  recentCalls.set(key, { name: name ?? null, command: command ?? null });
+  while (recentCalls.size > RECENT_CALLS_MAX) {
+    const oldest = recentCalls.keys().next().value;
+    recentCalls.delete(oldest);
+  }
+}
+
+function lookupRecentCommand(callId) {
+  if (callId === undefined || callId === null || callId === "") return null;
+  return recentCalls.get(String(callId))?.command ?? null;
+}
+
+function rememberApproval(sessionId, summary) {
+  if (!sessionId) return;
+  pendingApprovals.set(String(sessionId), {
+    id: summary?.id ?? null,
+    toolName: summary?.toolName ?? null,
+    callId: summary?.callId ?? null,
+    command: summary?.command ?? null,
+    reason: summary?.reason ?? null,
+  });
+}
+
+function clearApproval(sessionId) {
+  if (!sessionId) return;
+  pendingApprovals.delete(String(sessionId));
+}
+
 function summarizeEvent(rawEv) {
   const ev = unwrapRecord(rawEv);
   if (!ev || typeof ev !== "object") return ev;
@@ -227,7 +301,10 @@ function summarizeEvent(rawEv) {
     time: ev.time,
   };
   const d = ev.data;
-  if (!d || typeof d !== "object") return out;
+  if (!d || typeof d !== "object") {
+    if (ev.type === "approval/asked") out.command = lookupRecentCommand(ev.callId ?? ev.id) ?? null;
+    return out;
+  }
   switch (ev.type) {
     case "user/message": {
       const content = Array.isArray(d.content) ? d.content : [];
@@ -256,6 +333,10 @@ function summarizeEvent(rawEv) {
       out.callId = d.callId;
       out.name = d.name;
       out.arguments = d.arguments;
+      const command = previewCommand(
+        firstPreviewSource(d.arguments, d.command, d.input, d.toolInput, d.params),
+      );
+      rememberCall(d.callId, d.name, command);
       if (d.name === "ask_user_question") {
         const questions = parseQuestionsArg(d.arguments);
         if (questions) out.questions = questions;
@@ -280,12 +361,18 @@ function summarizeEvent(rawEv) {
       out.turn = d.turn;
       if (d.reason) out.reason = d.reason;
       break;
-    case "approval/asked":
+    case "approval/asked": {
       out.id = d.id;
       out.toolName = d.toolName;
       out.callId = d.callId;
       out.reason = d.reason;
+      let command = previewCommand(
+        firstPreviewSource(d.command, d.arguments, d.input, d.toolInput, d.params),
+      );
+      if (!command) command = lookupRecentCommand(d.callId);
+      out.command = command ?? null;
       break;
+    }
     case "approval/decided":
       out.id = d.id;
       out.outcome = d.outcome;
@@ -318,11 +405,122 @@ function getPendingInputs(ctx, sessionId) {
   }
 }
 
+function digPending(event, key) {
+  if (!event || typeof event !== "object") return undefined;
+  if (event[key] !== undefined && event[key] !== null) return event[key];
+  const data = event.data;
+  if (data && typeof data === "object" && data[key] !== undefined && data[key] !== null) return data[key];
+  return undefined;
+}
+
+function classifyPendingType(event) {
+  let blob = "";
+  try {
+    blob = typeof event === "string" ? event : JSON.stringify(event);
+  } catch {
+    blob = String(event ?? "");
+  }
+  const lower = blob.toLowerCase();
+  if (lower.includes("approval")) return "approval";
+  if (lower.includes("question")) return "question";
+  return "other";
+}
+
+function structurePendingEntry(entry) {
+  const event = entry && typeof entry === "object" && "event" in entry ? entry.event : entry;
+  const sessionId = String(entry?.sessionId ?? entry?.agentId ?? "");
+  const type = classifyPendingType(event);
+  const out = { type, event, sessionId };
+  const id = digPending(event, "id");
+  const toolName = digPending(event, "toolName") ?? digPending(event, "name");
+  const callId = digPending(event, "callId");
+  const reason = digPending(event, "reason");
+  let command = previewCommand(
+    firstPreviewSource(
+      digPending(event, "command"),
+      digPending(event, "arguments"),
+      digPending(event, "input"),
+      digPending(event, "toolInput"),
+      digPending(event, "params"),
+    ),
+  );
+  if (!command && callId !== undefined) command = lookupRecentCommand(callId);
+  if (id !== undefined) out.id = id;
+  if (toolName !== undefined) out.toolName = toolName;
+  if (callId !== undefined) out.callId = callId;
+  if (command) out.command = command;
+  if (reason !== undefined) out.reason = reason;
+  const lacks =
+    out.id === undefined &&
+    out.toolName === undefined &&
+    out.callId === undefined &&
+    !out.command &&
+    out.reason === undefined;
+  if (sessionId && (type === "approval" || (type === "other" && lacks))) {
+    const cached = pendingApprovals.get(sessionId);
+    if (cached) {
+      if (out.id === undefined && cached.id != null) out.id = cached.id;
+      if (out.toolName === undefined && cached.toolName != null) out.toolName = cached.toolName;
+      if (out.callId === undefined && cached.callId != null) out.callId = cached.callId;
+      if (!out.command && cached.command) out.command = cached.command;
+      if (out.reason === undefined && cached.reason != null) out.reason = cached.reason;
+    }
+  }
+  return out;
+}
+
+function structurePendingInputs(entries) {
+  if (!Array.isArray(entries)) return [];
+  return entries.map((entry) => structurePendingEntry(entry && typeof entry === "object" ? entry : { event: entry }));
+}
+
+function entryHasPending(value) {
+  if (value == null) return false;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "string") return value.trim().length > 0;
+  if (typeof value === "object") return Object.keys(value).length > 0;
+  return Boolean(value);
+}
+
+function normalizePendingInput(value) {
+  if (Array.isArray(value)) return value;
+  if (value == null || value === "") return [];
+  return [value];
+}
+
+function sessionRecency(session) {
+  const keys = ["updatedAt", "lastActiveAt", "lastActivityAt", "mtime", "createdAt"];
+  for (const key of keys) {
+    const value = session?.[key];
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+    if (typeof value === "string") {
+      const parsed = Date.parse(value);
+      if (!Number.isNaN(parsed)) return parsed;
+    }
+  }
+  return null;
+}
+
+function takeRecentSessions(list, limit) {
+  const scored = list.map((session, index) => ({ session, index, at: sessionRecency(session) }));
+  const anyTime = scored.some((row) => row.at !== null);
+  if (!anyTime) return list.slice(0, limit);
+  scored.sort((a, b) => {
+    const av = a.at ?? -1;
+    const bv = b.at ?? -1;
+    if (bv !== av) return bv - av;
+    return a.index - b.index;
+  });
+  return scored.slice(0, limit).map((row) => row.session);
+}
+
 /**
  * Routes that stay reachable while the gate is in `readonly`.
  * GET /health is handled before the gate and is always reachable.
  */
 function isReadOnlyRoute(method, pathname) {
+  // 批量状态是只读查询，readonly 下放行；paused 在闸门更早处仍返回 423。
+  if (method === "POST" && pathname === "/sessions/states") return true;
   if (method !== "GET") return false;
   if (pathname === "/sessions") return true;
   const m = pathname.match(/^\/sessions\/([^/]+)(?:\/([^/]+))?$/);
@@ -381,6 +579,7 @@ export function apply(ctx, config = {}) {
   const streamResponses = new Set();
   /** sessionId -> { cwd, at } short-lived cache used by the allow-list */
   const cwdCache = new Map();
+  let disposeApprovalWatch = null;
 
   const log = (level, msg) => {
     try {
@@ -389,6 +588,20 @@ export function apply(ctx, config = {}) {
       // ignore logger errors
     }
   };
+
+  disposeApprovalWatch = ctx.on?.("session/event", (session, event) => {
+    try {
+      const sid = session?.id ?? session?.sessionId;
+      if (!sid || !event) return;
+      const ev = unwrapRecord(event);
+      if (!ev || typeof ev !== "object" || !ev.type) return;
+      const summary = summarizeEvent(ev);
+      if (ev.type === "approval/asked") rememberApproval(sid, summary);
+      else if (ev.type === "approval/decided" || ev.type === "turn/end") clearApproval(sid);
+    } catch {
+      // cache updates must never break the bus
+    }
+  });
 
   /**
    * Close every active NDJSON stream right now.
@@ -416,7 +629,7 @@ export function apply(ctx, config = {}) {
 
   const modeLabel = (m) => {
     if (m === MODE_PAUSED) return `${MODE_PAUSED}（已熔断：除 GET /health 外一律返回 423）`;
-    if (m === MODE_READONLY) return `${MODE_READONLY}（只读：仅放行查询与事件流，写操作返回 403）`;
+    if (m === MODE_READONLY) return `${MODE_READONLY}（只读：仅放行查询、事件流与 POST /sessions/states，其它写操作返回 403）`;
     return `${MODE_FULL}（全部放行）`;
   };
 
@@ -1141,6 +1354,7 @@ export function apply(ctx, config = {}) {
         workspaceCreate: Boolean(ctx.workspaceController?.create),
         commandsExecute: Boolean((ctx.get?.("commands") ?? ctx.commands)?.execute),
         configSchema: true,
+        batchStates: true,
         settingsForm: Boolean(
           (() => {
             try {
@@ -1336,12 +1550,77 @@ export function apply(ctx, config = {}) {
           cwd,
           agentPreset: created.agentPreset || null,
           permission: permissionResult,
+          ...(body.permission ? { permissionMode: String(body.permission), permissionRequested: String(body.permission) } : {}),
+          ...(body.agentPreset ? { presetRequested: String(body.agentPreset) } : {}),
           ...(modelWarning
             ? { model: null, modelWarning }
             : modelResult
               ? { model: modelResult }
               : {}),
         });
+      }
+
+      // POST /sessions/states — read-only batch snapshot (also allowed in readonly mode)
+      if (method === "POST" && pathname === "/sessions/states") {
+        const body = await readJsonBody(req);
+        const payload = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+        const requested = Array.isArray(payload.sessionIds)
+          ? [...new Set(payload.sessionIds.map((id) => String(id)).filter(Boolean))]
+          : [];
+        const activeOnly = payload.activeOnly === true || payload.active === true;
+        auditEntry.action = "sessions:states";
+        const listed = await ctx.sessionController.list({}, ac.signal);
+        let pool = listed?.items ?? [];
+        if (whitelistActive) pool = pool.filter((s) => workspaceAllowed(s.cwd));
+        const byId = new Map(pool.map((s) => [String(s.sessionId), s]));
+        const preloaded = new Map();
+        let selected;
+        if (requested.length > 0) {
+          selected = requested.map((id) => byId.get(id)).filter(Boolean);
+        } else {
+          const visible = pool.filter((s) => s.origin !== "subagent");
+          if (activeOnly) {
+            const picked = [];
+            for (const s of visible) {
+              const sessionId = String(s.sessionId);
+              if (s.running === true || entryHasPending(s.pendingInput) || getPendingInputs(ctx, sessionId).length > 0) {
+                picked.push(s);
+                continue;
+              }
+              try {
+                const state = await ctx.sessionController.state({ sessionId }, ac.signal);
+                preloaded.set(sessionId, state);
+                if (state?.running === true || entryHasPending(state?.pendingInput)) picked.push(s);
+              } catch {
+                // 无法分类的会话不进入 activeOnly 集合，也不让整批失败
+              }
+            }
+            selected = picked;
+          } else {
+            selected = takeRecentSessions(visible, 20);
+          }
+        }
+        const items = [];
+        for (const s of selected) {
+          const sessionId = String(s.sessionId);
+          try {
+            const state = preloaded.get(sessionId) ?? (await ctx.sessionController.state({ sessionId }, ac.signal));
+            items.push({
+              sessionId,
+              title: state?.title ?? s.title ?? s.projections?.values?.title ?? null,
+              cwd: state?.cwd ?? s.cwd ?? null,
+              running: state?.running ?? s.running ?? false,
+              blank: state?.blank ?? s.blank ?? null,
+              cursor: state?.cursor ?? s.cursor ?? null,
+              pendingInput: normalizePendingInput(state?.pendingInput),
+              pendingInputs: structurePendingInputs(getPendingInputs(ctx, sessionId)),
+            });
+          } catch (err) {
+            items.push({ sessionId, error: formatError(err) });
+          }
+        }
+        auditEntry.summary = `批量状态 ${items.length} 个`;
+        return sendJson(res, 200, { ok: true, items });
       }
 
       // Routes under /sessions/:id/...
@@ -1372,7 +1651,7 @@ export function apply(ctx, config = {}) {
             ok: true,
             sessionId,
             state,
-            pendingInputs: getPendingInputs(ctx, sessionId),
+            pendingInputs: structurePendingInputs(getPendingInputs(ctx, sessionId)),
           });
         }
 
@@ -1710,6 +1989,8 @@ export function apply(ctx, config = {}) {
             (pendingHasQuestion(initialPending) || pendingHasQuestion(initState?.pendingInput))
           ) {
             finish("question-required");
+          } else if (!finished && exitOnIdle && pendingHasApproval(initState?.pendingInput)) {
+            finish("approval-required");
           } else if (!finished && exitOnIdle && initState?.pendingInput?.length > 0) {
             finish("input-required");
           } else if (
@@ -1773,6 +2054,13 @@ export function apply(ctx, config = {}) {
     log("info", "dispose: closing active streams and connections");
 
     closeAllStreams("dispose");
+    try {
+      if (typeof disposeApprovalWatch === "function") disposeApprovalWatch();
+    } catch {
+      // ignore
+    }
+    pendingApprovals.clear();
+    recentCalls.clear();
 
     try {
       server.closeAllConnections?.();

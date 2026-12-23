@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -33,10 +34,38 @@ import urllib.request
 from pathlib import Path
 
 DSH_HOME = Path(os.environ.get("DSH_HOME") or (Path.home() / ".dsh"))
-CLI_VERSION = "3.2.0"
+CLI_VERSION = "3.3.1"
 DEFAULT_URL = os.environ.get("DSH_BRIDGE_URL", "http://127.0.0.1:3089").rstrip("/")
 TOKEN_FILE = Path(os.environ.get("DSH_BRIDGE_TOKEN_FILE") or (DSH_HOME / ".anti-to-dsh-token"))
-EFFORT_CHOICES = ["off", "low", "medium", "high", "max"]
+EFFORT_CHOICES = ["off", "low", "medium", "high", "xhigh", "max"]
+EFFORT_HELP = "off|low|medium|high|xhigh|max"
+_HEALTH_EFFORTS: dict[str, list[str]] = {}
+
+
+def configure_stdio(stdout=None, stderr=None) -> None:
+    """Force UTF-8 stdout/stderr. Objects without reconfigure are left alone."""
+    streams = (
+        sys.stdout if stdout is None else stdout,
+        sys.stderr if stderr is None else stderr,
+    )
+    for stream in streams:
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue
+
+
+configure_stdio()
+
+
+def bridge_invocation() -> str:
+    """How this process was launched, without a bare `dsh-bridge` that may not be on PATH."""
+    exe = Path(sys.executable).name or "python"
+    script = Path(__file__).name or "dsh-bridge.py"
+    return f"{exe} {script}"
 
 TAG_MAP = {
     "dispatch": "[Antigravity 指挥]",
@@ -156,11 +185,31 @@ def describe_http_error(status: int, code: str | None, message: str) -> str:
         )
 
     if status == 404:
+        text = message or ""
+        lowered = text.lower()
+        session_missing = code == "session/not-found" or any(
+            hint in text or hint in lowered
+            for hint in (
+                "会话不存在",
+                "会话已被删除",
+                "session not found",
+                "session does not exist",
+                "no such session",
+                "unknown session",
+            )
+        )
+        if session_missing:
+            return "\n".join(
+                [
+                    "会话 ID 不存在或已被删除，请核对完整 UUID 或执行 sessions 查询。",
+                    f"DSH 侧原始说明：{text or '（无）'}",
+                ]
+            )
         return "\n".join(
             [
                 f"DSH 侧没有这个路由（HTTP 404 · {code or 'not-found'}）。",
-                f"DSH 侧原始说明：{message or '（无）'}",
-                "常见原因：DSH 侧装的是旧版插件（缺少该能力）。请在插件管理里把 anti-to-dsh-bridge 升级到 v3.1.0 后重载。",
+                f"DSH 侧原始说明：{text or '（无）'}",
+                "常见原因：DSH 侧装的是旧版插件（缺少该能力）。请在插件管理里把 anti-to-dsh-bridge 升级到 v3.3.0 后重载。",
             ]
         )
 
@@ -197,7 +246,13 @@ def read_token() -> str:
                 ]
             )
         )
-    tok = TOKEN_FILE.read_text(encoding="utf-8").strip()
+    try:
+        tok = TOKEN_FILE.read_text(encoding="utf-8").strip()
+    except (PermissionError, OSError):
+        raise BridgeError(
+            "无法读取 token 文件（Windows 下运行 CLI 需开启 BypassSandbox: true）"
+            f"：{TOKEN_FILE}"
+        ) from None
     if not tok:
         raise BridgeError(f"密钥文件 {TOKEN_FILE} 为空。请在 DSH 会话里执行 /anti rotate 重新生成。")
     return tok
@@ -215,7 +270,12 @@ def api_request(base_url: str, method: str, path: str, body: dict | None = None,
     req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            parsed = json.loads(resp.read().decode("utf-8"))
+        if isinstance(parsed, dict) and path.split("?", 1)[0] == "/health":
+            efforts = parsed.get("supportedEfforts")
+            if isinstance(efforts, list):
+                _HEALTH_EFFORTS[base_url] = [x for x in efforts if isinstance(x, str)]
+        return parsed
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", "replace")
         code = None
@@ -472,15 +532,24 @@ def truncate_reply(text: str, max_chars: int) -> str:
 
 
 class DiffStatTracker:
-    def __init__(self, base_url: str, sid: str):
+    def __init__(self, base_url: str, sid: str, scope: str = "session", modified_provider=None):
         self.base_url = base_url
         self.sid = sid
+        self.scope = scope if scope in ("session", "repo") else "session"
+        self.modified_provider = modified_provider
         self.cwd: str | None = None
         self.git_root: str | None = None
         self.baseline: set[str] = set()
+        self.baseline_untracked: set[str] = set()
         self.regex_paths: list[str] = []
         self.available = False
         self.checked = False
+        self.has_head = False
+        self.turn_snapshots: dict[str, bytes | str | None] = {}
+        self._snapshot_bytes = 0
+        self._tmp_files: list[str] = []
+        self.snap_file_max = 2 * 1024 * 1024
+        self.snap_total_max = 32 * 1024 * 1024
 
     def _unavailable(self, reason: str) -> None:
         msg = " ".join(str(reason).split()) or "未知原因"
@@ -569,6 +638,10 @@ class DiffStatTracker:
             self._unavailable("cwd 不在 git 工作区内")
             return
         self.git_root = os.path.abspath(cp.stdout.strip())
+        head = self._run_git(["rev-parse", "--verify", "HEAD"])
+        if head is None:
+            return
+        self.has_head = head.returncode == 0
         cp = self._run_git(["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"])
         if cp is None:
             return
@@ -576,10 +649,198 @@ class DiffStatTracker:
             self._unavailable((cp.stderr or cp.stdout or "git status 失败").strip())
             return
         self.baseline = self._parse_status_lines(cp.stdout)
+        self.baseline_untracked = self._untracked_rels(self.baseline)
         self.available = True
+
+    def _untracked_rels(self, lines: set[str]) -> set[str]:
+        found: set[str] = set()
+        anchor = self.git_root or self.cwd
+        for line in lines:
+            path, is_untracked = self._porcelain_path(line)
+            if path and is_untracked:
+                rel = self._rel_in_cwd(path, base_dir=anchor)
+                if rel:
+                    found.add(rel)
+        return found
+
+    def _fallback_files(self, modified_files) -> None:
+        files: list[str] = []
+        if self.modified_provider is not None:
+            try:
+                files = [str(p) for p in (self.modified_provider() or []) if str(p).strip()]
+            except Exception:
+                files = []
+        if not files and modified_files:
+            files = [str(p) for p in modified_files if str(p).strip()]
+        print("📁 修改文件（无 Git 兜底）:", flush=True)
+        if not files:
+            print("   （本轮未记录到修改文件）", flush=True)
+            return
+        for rel in files:
+            abs_p = rel
+            if self.cwd and not os.path.isabs(rel):
+                abs_p = os.path.join(self.cwd, rel)
+            size = ""
+            try:
+                if os.path.isfile(abs_p):
+                    size = f" ({os.path.getsize(abs_p)} bytes)"
+            except OSError:
+                size = ""
+            print(f"   - {rel}{size}", flush=True)
+
+    def _is_truly_new(self, rel: str, delta_untracked: set[str], previous_untracked: set[str]) -> bool:
+        if rel in previous_untracked:
+            return False
+        if not self.has_head:
+            return rel in delta_untracked
+        return True
+
+    def _abs_rel(self, rel: str) -> str:
+        return os.path.join(self.cwd or ".", rel.replace("/", os.sep))
+
+    def _read_bytes(self, abs_p: str) -> bytes | None:
+        try:
+            with open(abs_p, "rb") as fh:
+                return fh.read()
+        except OSError:
+            return None
+
+    def _hash_file(self, abs_p: str) -> str | None:
+        digest = hashlib.sha256()
+        try:
+            with open(abs_p, "rb") as fh:
+                while True:
+                    chunk = fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+        except OSError:
+            return None
+        return digest.hexdigest()
+
+    def _capture_snapshot(self, rel: str) -> None:
+        if rel in self.turn_snapshots or not self.cwd:
+            return
+        abs_p = self._abs_rel(rel)
+        if not os.path.isfile(abs_p):
+            self.turn_snapshots[rel] = None
+            return
+        try:
+            size = os.path.getsize(abs_p)
+        except OSError:
+            self.turn_snapshots[rel] = None
+            return
+        if size > self.snap_file_max or self._snapshot_bytes + size > self.snap_total_max:
+            digest = self._hash_file(abs_p)
+            self.turn_snapshots[rel] = "sha256:" + (digest or "unavailable")
+            return
+        data = self._read_bytes(abs_p)
+        if data is None:
+            self.turn_snapshots[rel] = None
+            return
+        self.turn_snapshots[rel] = data
+        self._snapshot_bytes += len(data)
+
+    def _release_snapshots(self) -> None:
+        self.turn_snapshots.clear()
+        self._snapshot_bytes = 0
+        temps = list(self._tmp_files)
+        self._tmp_files.clear()
+        for path in temps:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def _rewrite_diff_paths(self, text: str, tmp: str, actual: str, rel: str) -> str:
+        reps: list[str] = []
+        for path in (tmp, actual):
+            if not path:
+                continue
+            reps.append(path)
+            reps.append(os.path.abspath(path))
+            reps.append(path.replace("\\", "/"))
+            reps.append(os.path.abspath(path).replace("\\", "/"))
+        for path in sorted(set(reps), key=len, reverse=True):
+            if path:
+                text = text.replace(path, rel)
+        return text
+
+    def _no_index_stat(self, before: bytes, actual: str, rel: str) -> list[str]:
+        fd, tmp = tempfile.mkstemp(prefix="dsh-snap-")
+        os.close(fd)
+        self._tmp_files.append(tmp)
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(before)
+        except OSError:
+            return [rel]
+        cp = self._run_git(["diff", "--no-index", "--stat", "--", tmp, actual])
+        if cp is None:
+            return []
+        if cp.returncode not in (0, 1):
+            self._unavailable((cp.stderr or cp.stdout or "git diff --no-index 失败").strip())
+            return []
+        text = self._rewrite_diff_paths(cp.stdout or "", tmp, actual, rel)
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        return lines or [rel]
+
+    def _index_stat(self, rel: str) -> list[str]:
+        cp = self._run_git(["diff", "--stat", "--", rel])
+        if cp is None:
+            return [rel]
+        if cp.returncode != 0:
+            self._unavailable((cp.stderr or cp.stdout or "git diff 失败").strip())
+            return [rel]
+        lines = [ln for ln in (cp.stdout or "").splitlines() if ln.strip()]
+        return lines or [rel]
+
+    def _maybe_warn_hidden(self, rel: str, warned: set[str]) -> None:
+        name = rel.replace("\\", "/").rsplit("/", 1)[-1]
+        if not name.startswith(".") or rel in warned:
+            return
+        warned.add(rel)
+        print(f"⚠️ [隐藏文件] 检测到未跟踪点文件: {rel}（审校清单，勿误提交）", flush=True)
+
+    def _emit_turn_snapshots(self, hidden_warned: set[str]) -> None:
+        stat_lines: list[str] = []
+        index_lines: list[str] = []
+        for rel in list(self.turn_snapshots):
+            snap = self.turn_snapshots[rel]
+            abs_p = self._abs_rel(rel)
+            exists = os.path.isfile(abs_p)
+            if snap is None:
+                if exists:
+                    print(f"+ 新增: {rel}", flush=True)
+                    self._maybe_warn_hidden(rel, hidden_warned)
+                continue
+            if isinstance(snap, bytes):
+                if not exists:
+                    print(f"- 删除: {rel}", flush=True)
+                    continue
+                current = self._read_bytes(abs_p)
+                if current is not None and current == snap:
+                    continue
+                stat_lines.extend(self._no_index_stat(snap, abs_p, rel))
+                continue
+            if isinstance(snap, str) and snap.startswith("sha256:"):
+                if exists:
+                    digest = self._hash_file(abs_p)
+                    if digest and snap == "sha256:" + digest:
+                        continue
+                index_lines.extend(self._index_stat(rel))
+        if stat_lines:
+            print("📊 改动统计（git diff --stat）:", flush=True)
+            for ln in stat_lines[:25]:
+                print(f"   {ln}", flush=True)
+        if index_lines:
+            print("📊 改动统计（git diff --stat）:", flush=True)
+            for ln in index_lines[:25]:
+                print(f"   {ln} (相对index)", flush=True)
 
     def on_turn_start(self) -> None:
         self.regex_paths = []
+        self._release_snapshots()
 
     def note_tool_call(self, name, arguments) -> None:
         if not self.available:
@@ -587,30 +848,37 @@ class DiffStatTracker:
         for p in extract_modified_paths(name, arguments):
             if p not in self.regex_paths:
                 self.regex_paths.append(p)
+            rel = self._rel_in_cwd(p, base_dir=self.cwd)
+            if rel:
+                self._capture_snapshot(rel)
 
-    def on_turn_end(self) -> None:
-        if not self.available or not self.cwd:
+    def on_turn_end(self, modified_files=None) -> None:
+        try:
+            self._on_turn_end_body(modified_files)
+        finally:
             self.regex_paths = []
+            self._release_snapshots()
+
+    def _on_turn_end_body(self, modified_files=None) -> None:
+        if not self.available or not self.cwd:
+            self._fallback_files(modified_files)
             return
         cp = self._run_git(["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"])
         if cp is None:
-            self.regex_paths = []
+            self._emit_turn_snapshots(set())
+            self._fallback_files(modified_files)
             return
         if cp.returncode != 0:
             self._unavailable((cp.stderr or cp.stdout or "git status 失败").strip())
-            self.regex_paths = []
+            self._emit_turn_snapshots(set())
+            self._fallback_files(modified_files)
             return
         current_lines = self._parse_status_lines(cp.stdout)
         delta_lines = current_lines - self.baseline
         self.baseline = current_lines
         porcelain_anchor = self.git_root or self.cwd
-        current_untracked: set[str] = set()
-        for line in current_lines:
-            p, is_untracked = self._porcelain_path(line)
-            if p and is_untracked:
-                rel = self._rel_in_cwd(p, base_dir=porcelain_anchor)
-                if rel:
-                    current_untracked.add(rel)
+        current_untracked = self._untracked_rels(current_lines)
+        delta_untracked = self._untracked_rels(delta_lines)
         porcelain_paths: list[str] = []
         for line in delta_lines:
             p, _ = self._porcelain_path(line)
@@ -618,38 +886,116 @@ class DiffStatTracker:
                 rel = self._rel_in_cwd(p, base_dir=porcelain_anchor)
                 if rel and rel not in porcelain_paths:
                     porcelain_paths.append(rel)
-        combined: list[str] = []
+        session_rels: list[str] = []
         for p in self.regex_paths:
             rel = self._rel_in_cwd(p, base_dir=self.cwd)
-            if rel and rel not in combined:
-                combined.append(rel)
-        for rel in porcelain_paths:
-            if rel not in combined:
-                combined.append(rel)
-        self.regex_paths = []
-        if not combined:
-            return
-        tracked: list[str] = []
-        untracked: list[str] = []
-        for rel in combined:
-            if rel in current_untracked:
-                untracked.append(rel)
-            else:
-                tracked.append(rel)
-        if tracked:
-            cp = self._run_git(["diff", "--stat", "--", *tracked])
-            if cp is None:
-                return
-            if cp.returncode != 0:
-                self._unavailable((cp.stderr or cp.stdout or "git diff 失败").strip())
-                return
-            lines = [ln for ln in cp.stdout.splitlines() if ln.strip()]
-            if lines:
-                print("📊 改动统计（git diff --stat）:", flush=True)
-                for ln in lines[:25]:
-                    print(f"   {ln}", flush=True)
-        for rel in untracked:
-            print(f"+ 新增: {rel}", flush=True)
+            if rel and rel not in session_rels:
+                session_rels.append(rel)
+        if self.scope == "repo":
+            target: list[str] = []
+            for rel in session_rels + porcelain_paths:
+                if rel not in target:
+                    target.append(rel)
+        else:
+            target = session_rels
+        previous_untracked = set(self.baseline_untracked)
+        self.baseline_untracked = set(current_untracked)
+        hidden_warned: set[str] = set()
+        self._emit_turn_snapshots(hidden_warned)
+        if target:
+            tracked: list[str] = []
+            untracked: list[str] = []
+            for rel in target:
+                if rel in current_untracked:
+                    untracked.append(rel)
+                else:
+                    tracked.append(rel)
+            tracked = [rel for rel in tracked if rel not in self.turn_snapshots]
+            diff_failed = False
+            if tracked and self.has_head:
+                cp = self._run_git(["diff", "--stat", "--", *tracked])
+                if cp is None:
+                    diff_failed = True
+                elif cp.returncode != 0:
+                    self._unavailable((cp.stderr or cp.stdout or "git diff 失败").strip())
+                    diff_failed = True
+                else:
+                    lines = [ln for ln in cp.stdout.splitlines() if ln.strip()]
+                    if lines:
+                        print("📊 改动统计（git diff --stat）:", flush=True)
+                        for ln in lines[:25]:
+                            print(f"   {ln}", flush=True)
+            if not diff_failed:
+                for rel in untracked:
+                    if rel in self.turn_snapshots:
+                        continue
+                    if self._is_truly_new(rel, delta_untracked, previous_untracked):
+                        print(f"+ 新增: {rel}", flush=True)
+        for rel in sorted(delta_untracked):
+            self._maybe_warn_hidden(rel, hidden_warned)
+
+
+def clip_text(value, limit: int = 300) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        try:
+            value = json.dumps(value, ensure_ascii=False)
+        except TypeError:
+            value = str(value)
+    value = value.replace("\r", " ").replace("\n", " ").strip()
+    if len(value) > limit:
+        return value[:limit] + "…"
+    return value
+
+
+def normalize_modified_path(path: str, cwd: str | None = None) -> str:
+    text = (path or "").strip().replace("\\", "/")
+    while "//" in text:
+        text = text.replace("//", "/")
+    if text.startswith("./"):
+        text = text[2:]
+    root = (cwd or "").strip().replace("\\", "/").rstrip("/")
+    if root and text:
+        cmp_text = text.lower() if os.name == "nt" else text
+        cmp_root = root.lower() if os.name == "nt" else root
+        if cmp_text == cmp_root:
+            return ""
+        prefix = cmp_root + "/"
+        if cmp_text.startswith(prefix):
+            text = text[len(root) + 1 :]
+    return text
+
+
+def paths_are_alias(a: str, b: str) -> bool:
+    if os.name == "nt":
+        left, right = a.lower(), b.lower()
+    else:
+        left, right = a, b
+    if left == right:
+        return True
+    return left.endswith("/" + right) or right.endswith("/" + left)
+
+
+def format_approval_line(ev: dict) -> str:
+    seq = ev.get("seq", "?")
+    command = ev.get("command")
+    if command is None and isinstance(ev.get("arguments"), dict):
+        command = ev["arguments"].get("command")
+    if command is None and isinstance(ev.get("data"), dict):
+        command = ev["data"].get("command")
+    shown = clip_text(command if command is not None else "", 300)
+    return (
+        f"⚠️ [#{seq} 待审批] id={ev.get('id')} tool={ev.get('toolName')} "
+        f"reason={ev.get('reason') or ''} command={shown}"
+    )
+
+
+def format_tool_dist(counts: dict) -> str:
+    if not counts:
+        return "工具分布: （无）"
+    parts = [f"{name}={count}" for name, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+    return "工具分布: " + ", ".join(parts)
 
 
 class SummaryState:
@@ -660,24 +1006,272 @@ class SummaryState:
         verbose: bool = False,
         max_reply_chars: int = 2500,
         sid: str = "<sid>",
+        cwd: str | None = None,
+        base_url: str | None = None,
+        exit_on_approval: bool = True,
+        pause_on_max_tools: bool = False,
+        heartbeat_tools: int = 15,
+        heartbeat_secs: int = 30,
+        summary_heartbeat: bool = False,
+        reattached_from_cursor: int | None = None,
     ):
         self.max_errors = max_errors
         self.max_tools = max_tools
         self.verbose = verbose
         self.max_reply_chars = max_reply_chars
         self.sid = sid
+        self.cwd = cwd
+        self.base_url = base_url
+        self.exit_on_approval = exit_on_approval
+        self.pause_on_max_tools = pause_on_max_tools
+        self.heartbeat_tools = heartbeat_tools
+        self.heartbeat_secs = heartbeat_secs
+        self.summary_heartbeat = summary_heartbeat
+        self.reattached_from_cursor = reattached_from_cursor
         self.consecutive_errors = 0
+        self.consecutive_soft_errors = 0
         self.tool_calls_in_turn = 0
         self.modified_files: list[str] = []
+        self._file_keys: list[str] = []
         self.last_usage = None
         self.pending_message: dict | None = None
+        self.step = 0
+        self.cursor = None
+        self.tool_counts: dict[str, int] = {}
+        self.turn_tool_counts: dict[str, int] = {}
+        self.last_output_time = time.monotonic()
+        self.tools_since_output = 0
+        self.last_heartbeat_time = None
+        self.heartbeat_interval = self.heartbeat_secs
+        self.idle_since = self.last_output_time
+        self._hb_sig = None
+        self._batch_open = False
+        self._batch_pending = 0
+        self._batch_had_error = False
+        self._batch_had_soft = False
+        self._batch_step_id = None
+        self._cancel_sent = False
 
     def _warn(self, message: str) -> None:
         print(f"⚠️ [早退告警] {message}", flush=True)
+        self.note_output()
+
+    def _resume_hint(self) -> str:
+        inv = bridge_invocation()
+        if isinstance(self.cursor, int) and self.cursor >= 0:
+            return f"续接：{inv} watch {self.sid} --from-cursor {self.cursor} --exit-on-idle --summary"
+        return f"续接：{inv} watch {self.sid} --from-cursor --exit-on-idle --summary"
 
     def _warn_max_tools(self, message: str) -> None:
-        hint = f"续接：dsh-bridge watch {self.sid} --from-cursor --exit-on-idle --summary"
-        self._warn(f"{message} {hint}")
+        dist = format_tool_dist(self.turn_tool_counts)
+        self._warn(f"{message} {dist} 已改文件数: {len(self.modified_files)} {self._resume_hint()}")
+
+    def note_output(self) -> None:
+        self.last_output_time = time.monotonic()
+        self.tools_since_output = 0
+        self.heartbeat_interval = self.heartbeat_secs
+
+    def note_cursor(self, value) -> None:
+        if isinstance(value, int):
+            self.cursor = value
+            return
+        if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+            self.cursor = int(value.strip())
+
+    def _out(self, text: str) -> None:
+        print(text, flush=True)
+        self.note_output()
+
+    def _heartbeat_sig(self):
+        total = sum(self.tool_counts.values())
+        dist = tuple(sorted(self.tool_counts.items()))
+        return (self.step, total, dist, self.cursor)
+
+    def maybe_heartbeat(self) -> None:
+        if not self.summary_heartbeat:
+            return
+        if self.heartbeat_tools <= 0 and self.heartbeat_secs <= 0:
+            return
+        now = time.monotonic()
+        sig = self._heartbeat_sig()
+        total = sig[1]
+        dist = format_tool_dist(self.tool_counts).replace("工具分布: ", "", 1)
+        cursor = self.cursor if self.cursor is not None else "?"
+        changed = sig != self._hb_sig
+        if self.last_heartbeat_time is None:
+            due_time = self.heartbeat_secs > 0 and (now - self.last_output_time) >= self.heartbeat_secs
+        else:
+            due_time = self.heartbeat_interval > 0 and (now - self.last_heartbeat_time) >= self.heartbeat_interval
+        due_tools = self.heartbeat_tools > 0 and self.tools_since_output >= self.heartbeat_tools
+        if changed:
+            if not (due_tools or due_time):
+                return
+            self.heartbeat_interval = self.heartbeat_secs
+            self.idle_since = now
+            self._hb_sig = sig
+            self.last_heartbeat_time = now
+            self.tools_since_output = 0
+            print(f"⏱️ [进度] step={self.step} tools={total} ({dist}) cursor={cursor}", flush=True)
+            return
+        if self.heartbeat_interval <= 0 or self.last_heartbeat_time is None:
+            return
+        if (now - self.last_heartbeat_time) < self.heartbeat_interval:
+            return
+        idle_base = self.idle_since if self.idle_since is not None else now
+        idle = int(now - idle_base)
+        if idle < 0:
+            idle = 0
+        self._hb_sig = sig
+        self.last_heartbeat_time = now
+        cap = max(120, self.heartbeat_secs)
+        self.heartbeat_interval = min(self.heartbeat_interval * 2, cap)
+        print(f"⏱️ [等待模型] idle={idle}s step={self.step} tools={total} cursor={cursor}", flush=True)
+
+    def reset_turn(self) -> None:
+        self.tool_calls_in_turn = 0
+        self.consecutive_errors = 0
+        self.consecutive_soft_errors = 0
+        self._batch_had_soft = False
+        self.turn_tool_counts = {}
+        self.modified_files = []
+        self._file_keys = []
+        self.last_usage = None
+        self._batch_open = False
+        self._batch_pending = 0
+        self._batch_had_error = False
+        self._batch_step_id = None
+
+    def remember_modified(self, path: str) -> str | None:
+        norm = normalize_modified_path(path, self.cwd)
+        if not norm:
+            return None
+        key = norm.lower() if os.name == "nt" else norm
+        for idx, existing in enumerate(self._file_keys):
+            existing_disp = self.modified_files[idx]
+            if paths_are_alias(key, existing) or paths_are_alias(norm, existing_disp):
+                if len(norm) < len(existing_disp):
+                    self._file_keys[idx] = key
+                    self.modified_files[idx] = norm
+                return None
+        self._file_keys.append(key)
+        self.modified_files.append(norm)
+        return norm
+
+    def _open_batch(self, ev: dict) -> None:
+        step_id = ev.get("step")
+        if step_id is None:
+            step_id = ev.get("stepId")
+        if self._batch_open and self._batch_pending > 0 and (not isinstance(step_id, int) or step_id == self._batch_step_id):
+            self._batch_pending += 1
+            return
+        if isinstance(step_id, int):
+            self.step = step_id
+            self._batch_step_id = step_id
+        else:
+            self.step += 1
+            self._batch_step_id = None
+        self._batch_open = True
+        self._batch_had_error = False
+        self._batch_had_soft = False
+        self._batch_pending = 1
+
+    def observe_tool_call(self, ev: dict, count_guard: bool) -> int | None:
+        if not count_guard:
+            return None
+        name = str(ev.get("name") or "?")
+        self.tool_calls_in_turn += 1
+        self.tool_counts[name] = self.tool_counts.get(name, 0) + 1
+        self.turn_tool_counts[name] = self.turn_tool_counts.get(name, 0) + 1
+        self.tools_since_output += 1
+        self._open_batch(ev)
+        if self.max_tools > 0 and self.tool_calls_in_turn > self.max_tools:
+            self._warn_max_tools(
+                f"单轮工具调用次数已达 {self.tool_calls_in_turn} 次（超过 --max-tools {self.max_tools}），"
+                "可能陷入循环或范围失控；请立即用 --steer 介入或收紧任务边界。"
+            )
+            self._cancel_for_max_tools()
+            return 3
+        return None
+
+    def observe_tool_result(self, ev: dict, count_guard: bool) -> int | None:
+        err = ev.get("error")
+        out = ev.get("output") or ""
+        err_text = err if isinstance(err, str) else (json.dumps(err, ensure_ascii=False) if err else "")
+        combined = err_text
+        if isinstance(out, str) and out:
+            combined += ("\n" if combined else "") + out
+        sandbox_failed = "SANDBOX_PREPARATION_FAILED" in combined
+        is_soft = "FS_AMBIGUOUS_EDIT" in combined and not sandbox_failed
+        is_error = (bool(err) or sandbox_failed) and not is_soft
+        if not count_guard:
+            return None
+        if sandbox_failed:
+            self._warn(
+                "检测到 SANDBOX_PREPARATION_FAILED（沙盒准备失败），本轮已立即早退。"
+                "请通知 Antigravity 用 --steer 介入，或检查沙箱/权限配置后重试。"
+            )
+            return 2
+        if not self._batch_open or self._batch_pending <= 0:
+            self.step += 1
+            self._batch_open = True
+            self._batch_pending = 1
+            self._batch_had_error = False
+            self._batch_had_soft = False
+        if is_soft:
+            self._batch_had_soft = True
+        elif is_error:
+            self._batch_had_error = True
+        self._batch_pending = max(0, self._batch_pending - 1)
+        if self._batch_pending > 0:
+            return None
+        had_error = self._batch_had_error
+        had_soft = self._batch_had_soft
+        self._batch_open = False
+        self._batch_had_error = False
+        self._batch_had_soft = False
+        if had_error:
+            self.consecutive_errors += 1
+            if self.max_errors > 0 and self.consecutive_errors >= self.max_errors:
+                self._warn(
+                    f"已连续 {self.consecutive_errors} 个出错步骤（达到 --max-errors {self.max_errors}），"
+                    "本轮已早退。请先用 state 确认是否已自愈，确认卡住再用 --steer 介入纠偏。 "
+                    + self._resume_hint()
+                )
+                return 2
+        elif had_soft:
+            self.consecutive_soft_errors += 1
+            self._out(
+                f"ℹ️ [可自愈重试] 局部编辑未唯一匹配 (FS_AMBIGUOUS_EDIT)，不计入 --max-errors（连续软错误 {self.consecutive_soft_errors} 次）"
+            )
+            limit = max(self.max_errors * 2, 4)
+            if self.max_errors > 0 and self.consecutive_soft_errors >= limit:
+                self._warn(
+                    f"连续软错误已达 {self.consecutive_soft_errors} 次（阈值 {limit}），本轮已早退。"
+                    "请先用 state 确认是否已自愈，确认卡住再用 --steer 介入纠偏。 "
+                    + self._resume_hint()
+                )
+                return 2
+        else:
+            self.consecutive_errors = 0
+            self.consecutive_soft_errors = 0
+        return None
+
+    def observe_approval(self, ev: dict, count_guard: bool) -> int | None:
+        if count_guard and self.exit_on_approval:
+            return 4
+        return None
+
+    def _cancel_for_max_tools(self) -> None:
+        if not self.pause_on_max_tools or not self.base_url or self._cancel_sent:
+            return
+        self._cancel_sent = True
+        path = f"/sessions/{urllib.parse.quote(self.sid, safe='')}/cancel"
+        try:
+            api_request(self.base_url, "POST", path, {})
+            self._out("⏸️ 已请求中止后端 turn（--pause-on-max-tools）")
+        except BridgeError as e:
+            first = str(e).splitlines()[0] if str(e) else "未知错误"
+            self._out(f"⚠️ --pause-on-max-tools 取消失败: {first}")
 
     def flush_intermediate(self) -> None:
         if self.pending_message is None:
@@ -688,7 +1282,7 @@ class SummaryState:
         first = text.splitlines()[0] if text else ""
         if len(first) > 200:
             first = first[:199] + "…"
-        print(f"[#{msg.get('seq')} DSH·中间消息] {first}", flush=True)
+        self._out(f"[#{msg.get('seq')} DSH·中间消息] {first}")
 
     def flush_final(self) -> None:
         if self.pending_message is None:
@@ -696,19 +1290,17 @@ class SummaryState:
         msg = self.pending_message
         self.pending_message = None
         text = msg.get("text") or ""
-        print(f"[#{msg.get('seq')} DSH] {truncate_reply(text, self.max_reply_chars)}", flush=True)
+        self._out(f"[#{msg.get('seq')} DSH] {truncate_reply(text, self.max_reply_chars)}")
 
     def handle_event(self, ev: dict, count_guard: bool = True) -> int | None:
         t = ev.get("type", "?")
         seq = ev.get("seq", "?")
+        self.note_cursor(seq)
 
         if t == "turn/start":
             self.flush_final()
-            self.tool_calls_in_turn = 0
-            self.consecutive_errors = 0
-            self.modified_files = []
-            self.last_usage = None
-            print(f"── Turn {ev.get('turn')} 开始 ──", flush=True)
+            self.reset_turn()
+            self._out(f"── Turn {ev.get('turn')} 开始 ──")
             return None
 
         if t == "assistant/message":
@@ -717,10 +1309,10 @@ class SummaryState:
                 self.last_usage = ev.get("usage")
             if self.verbose:
                 if text:
-                    print(f"[#{seq} DSH] {text}", flush=True)
+                    self._out(f"[#{seq} DSH] {text}")
                 reasoning = (ev.get("reasoning") or "").strip()
                 if reasoning:
-                    print(f"[#{seq} 思考] {reasoning[:400]}{'…' if len(reasoning) > 400 else ''}", flush=True)
+                    self._out(f"[#{seq} 思考] {reasoning[:400]}{'…' if len(reasoning) > 400 else ''}")
                 return None
             if text:
                 if self.pending_message is not None:
@@ -734,28 +1326,25 @@ class SummaryState:
         if t == "tool/call":
             self.flush_intermediate()
             name = ev.get("name") or ""
-            if count_guard:
-                self.tool_calls_in_turn += 1
+            if name == "compress":
+                self._out(f"🗜️ [上下文压缩] seq=#{seq}")
             if self.verbose:
                 args_str = ev.get("arguments")
                 if not isinstance(args_str, str):
                     args_str = json.dumps(args_str, ensure_ascii=False)
                 if len(args_str) > 300:
                     args_str = args_str[:300] + "…"
-                print(f"[#{seq} 工具调用] {name} {args_str}", flush=True)
+                self._out(f"[#{seq} 工具调用] {name} {args_str}")
             is_ptc = name.lower() in RUN_CODE_TOOL_NAMES
             for p in extract_modified_paths(name, ev.get("arguments")):
-                if p not in self.modified_files:
-                    self.modified_files.append(p)
+                shown = self.remember_modified(p)
+                if shown:
                     label = "修改文件·PTC推断" if is_ptc else "修改文件"
-                    print(f"📝 [{label}] {p}", flush=True)
-            if count_guard and self.max_tools > 0 and self.tool_calls_in_turn > self.max_tools:
-                self._warn_max_tools(
-                    f"单轮工具调用次数已达 {self.tool_calls_in_turn} 次（超过 --max-tools {self.max_tools}），"
-                    "可能陷入循环或范围失控；请立即用 --steer 介入或收紧任务边界。"
-                )
-                return 3
-            return None
+                    self._out(f"📝 [{label}] {shown}")
+            code = self.observe_tool_call(ev, count_guard)
+            if code is None:
+                self.maybe_heartbeat()
+            return code
 
         if t == "tool/result":
             err = ev.get("error")
@@ -771,38 +1360,21 @@ class SummaryState:
                 detail = (err_text or combined or "").strip()
                 if len(detail) > 600:
                     detail = detail[:600] + "…"
-                print(f"❌ [#{seq} 工具报错] {ev.get('name') or ''} {detail}", flush=True)
-                if count_guard:
-                    self.consecutive_errors += 1
-                    if sandbox_failed:
-                        self._warn(
-                            "检测到 SANDBOX_PREPARATION_FAILED（沙盒准备失败），本轮已立即早退。"
-                            "请通知 Antigravity 用 --steer 介入，或检查沙箱/权限配置后重试。"
-                        )
-                        return 2
-                    if self.max_errors > 0 and self.consecutive_errors >= self.max_errors:
-                        self._warn(
-                            f"已连续 {self.consecutive_errors} 次工具报错（达到 --max-errors {self.max_errors}），"
-                            "本轮已早退。请立即用 --steer 介入纠偏。"
-                        )
-                        return 2
-            else:
-                if count_guard:
-                    self.consecutive_errors = 0
-                if self.verbose:
-                    print(f"[#{seq} 工具结果] ✅ {str(out)[:300]}", flush=True)
-            return None
+                self._out(f"❌ [#{seq} 工具报错] {ev.get('name') or ''} {detail}")
+            elif self.verbose:
+                self._out(f"[#{seq} 工具结果] ✅ {str(out)[:300]}")
+            code = self.observe_tool_result(ev, count_guard)
+            if code is None:
+                self.maybe_heartbeat()
+            return code
 
         if t == "approval/asked":
-            print(
-                f"⚠️ [#{seq} 待审批] id={ev.get('id')} tool={ev.get('toolName')} reason={ev.get('reason') or ''}",
-                flush=True,
-            )
-            return None
+            self._out(format_approval_line(ev))
+            return self.observe_approval(ev, count_guard)
 
         if t == "approval/decided":
             if self.verbose:
-                print(f"✔ [#{seq} 审批结果] id={ev.get('id')} outcome={ev.get('outcome')}", flush=True)
+                self._out(f"✔ [#{seq} 审批结果] id={ev.get('id')} outcome={ev.get('outcome')}")
             return None
 
         if t == "turn/end":
@@ -814,20 +1386,25 @@ class SummaryState:
                 detail = f" {json.dumps(extra, ensure_ascii=False)}" if extra else ""
             else:
                 kind, detail = str(reason or "?"), ""
-            print(f"── Turn {ev.get('turn')} 结束 ({kind}){detail} ──", flush=True)
+            self._out(f"── Turn {ev.get('turn')} 结束 ({kind}){detail} ──")
             usage = ev.get("usage") or self.last_usage
             if usage:
-                print(f"📊 Token 统计: {format_usage(usage)}", flush=True)
+                self._out(f"📊 Token 统计: {format_usage(usage)}")
             if self.modified_files:
-                print(f"📝 本轮修改文件 ({len(self.modified_files)}):", flush=True)
+                if isinstance(self.reattached_from_cursor, int) and self.reattached_from_cursor >= 0:
+                    title = f"📝 断点后修改文件 ({len(self.modified_files)}, cursor>{self.reattached_from_cursor}):"
+                else:
+                    title = f"📝 本轮修改文件 ({len(self.modified_files)}):"
+                self._out(title)
                 for p in self.modified_files:
-                    print(f"   - {p}", flush=True)
+                    self._out(f"   - {p}")
             return None
 
         if self.verbose:
             line = format_event_line(ev, verbose=True)
             if line:
-                print(line, flush=True)
+                self._out(line)
+        self.maybe_heartbeat()
         return None
 
 
@@ -885,7 +1462,7 @@ def format_event_line(ev: dict, verbose: bool = False) -> str | None:
             kind, detail = str(reason or "?"), ""
         return f"── Turn {ev.get('turn')} 结束 ({kind}){detail} ──"
     if t == "approval/asked":
-        return f"⚠️ [#{seq} 待审批] id={ev.get('id')} tool={ev.get('toolName')} reason={ev.get('reason') or ''}"
+        return format_approval_line(ev)
     if t == "approval/decided":
         return f"✔ [#{seq} 审批结果] id={ev.get('id')} outcome={ev.get('outcome')}"
     if t == "command/run":
@@ -910,6 +1487,12 @@ def stream_session(
     max_tools: int = 0,
     max_reply_chars: int = 2500,
     diff_stat: bool | None = None,
+    diff_scope: str = "session",
+    exit_on_approval: bool = True,
+    pause_on_max_tools: bool = False,
+    heartbeat_tools: int = 15,
+    heartbeat_secs: int = 30,
+    reattached_from_cursor: int | None = None,
 ) -> int:
     if diff_stat is None:
         diff_stat = summary
@@ -919,17 +1502,19 @@ def stream_session(
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
 
     log_handle = None
-    guard_active = summary or max_errors > 0 or max_tools > 0
-    summary_state = (
-        SummaryState(
-            max_errors=max_errors,
-            max_tools=max_tools,
-            verbose=verbose,
-            max_reply_chars=max_reply_chars,
-            sid=sid,
-        )
-        if guard_active
-        else None
+    summary_state = SummaryState(
+        max_errors=max_errors,
+        max_tools=max_tools,
+        verbose=verbose,
+        max_reply_chars=max_reply_chars,
+        sid=sid,
+        base_url=base_url,
+        exit_on_approval=exit_on_approval,
+        pause_on_max_tools=pause_on_max_tools,
+        heartbeat_tools=heartbeat_tools,
+        heartbeat_secs=heartbeat_secs,
+        summary_heartbeat=bool(summary),
+        reattached_from_cursor=reattached_from_cursor,
     )
     if summary:
         log_path = build_summary_log_path(sid, log_file)
@@ -942,60 +1527,66 @@ def stream_session(
 
     tracker = None
     if diff_stat:
-        tracker = DiffStatTracker(base_url, sid)
+        tracker = DiffStatTracker(
+            base_url,
+            sid,
+            scope=diff_scope,
+            modified_provider=lambda: list(summary_state.modified_files),
+        )
         tracker.start()
+        if tracker.cwd:
+            summary_state.cwd = tracker.cwd
 
     replay_cursor: int | None = None
+    last_turn_kind: str | None = None
+
+    def finish_code(code: int | None) -> int:
+        if code not in (None, 0):
+            return int(code)
+        if last_turn_kind == "error":
+            return 6
+        if last_turn_kind == "aborted":
+            return 7
+        return 0
+
+    def note_turn_end(ev: dict) -> None:
+        nonlocal last_turn_kind
+        if ev.get("type") != "turn/end":
+            return
+        reason = ev.get("reason")
+        if isinstance(reason, dict) and isinstance(reason.get("kind"), str):
+            last_turn_kind = reason.get("kind")
+        elif isinstance(reason, str) and reason:
+            last_turn_kind = reason
 
     def check_guard_non_summary(ev: dict, count_guard: bool = True) -> int | None:
-        if summary_state is None:
-            return None
         t = ev.get("type", "")
+        summary_state.note_cursor(ev.get("seq"))
         if t == "turn/start":
-            summary_state.tool_calls_in_turn = 0
-            summary_state.consecutive_errors = 0
+            summary_state.reset_turn()
             return None
         if t == "tool/call":
-            if count_guard:
-                summary_state.tool_calls_in_turn += 1
-            if count_guard and max_tools > 0 and summary_state.tool_calls_in_turn > max_tools:
-                summary_state._warn_max_tools(
-                    f"单轮工具调用次数已达 {summary_state.tool_calls_in_turn} 次（超过 --max-tools {max_tools}），"
-                    "可能陷入循环或范围失控；请立即用 --steer 介入或收紧任务边界。"
-                )
-                return 3
-            return None
+            if ev.get("name") == "compress":
+                summary_state._out(f"🗜️ [上下文压缩] seq=#{ev.get('seq', '?')}")
+            code = summary_state.observe_tool_call(ev, count_guard)
+            if code is None:
+                summary_state.maybe_heartbeat()
+            return code
         if t == "tool/result":
-            err = ev.get("error")
-            out = ev.get("output") or ""
-            err_text = err if isinstance(err, str) else (json.dumps(err, ensure_ascii=False) if err else "")
-            combined = err_text + (("\n" + out) if isinstance(out, str) and out else "")
-            sandbox_failed = "SANDBOX_PREPARATION_FAILED" in combined
-            if err or sandbox_failed:
-                if count_guard:
-                    summary_state.consecutive_errors += 1
-                    if sandbox_failed:
-                        summary_state._warn(
-                            "检测到 SANDBOX_PREPARATION_FAILED（沙盒准备失败），本轮已立即早退。"
-                            "请通知 Antigravity 用 --steer 介入，或检查沙箱/权限配置后重试。"
-                        )
-                        return 2
-                    if max_errors > 0 and summary_state.consecutive_errors >= max_errors:
-                        summary_state._warn(
-                            f"已连续 {summary_state.consecutive_errors} 次工具报错（达到 --max-errors {max_errors}），"
-                            "本轮已早退。请立即用 --steer 介入纠偏。"
-                        )
-                        return 2
-            else:
-                if count_guard:
-                    summary_state.consecutive_errors = 0
-            return None
+            code = summary_state.observe_tool_result(ev, count_guard)
+            if code is None:
+                summary_state.maybe_heartbeat()
+            return code
+        if t == "approval/asked":
+            return summary_state.observe_approval(ev, count_guard)
+        summary_state.maybe_heartbeat()
         return None
 
     def handle_message(msg: dict) -> int | None:
         nonlocal replay_cursor
         mtype = msg.get("type")
         if mtype == "bridge/ping":
+            summary_state.maybe_heartbeat()
             return None
         if mtype == "bridge/ready":
             st = msg.get("state") or {}
@@ -1006,10 +1597,10 @@ def stream_session(
                 replay_cursor = int(c.strip())
             elif isinstance(msg.get("cursor"), int):
                 replay_cursor = msg.get("cursor")
-            print(
-                f"[已连接桌面版实时流] session={sid} running={st.get('running')} cursor={st.get('cursor')}",
-                flush=True,
-            )
+            ready = f"[已连接桌面版实时流] session={sid} running={st.get('running')} cursor={st.get('cursor')}"
+            if isinstance(reattached_from_cursor, int) and reattached_from_cursor >= 0:
+                ready += f"（重挂：仅统计 cursor>{reattached_from_cursor} 之后）"
+            print(ready, flush=True)
             if msg.get("mode") and msg.get("mode") != "full":
                 print(f"⚠️ 桥接当前模式: {MODE_LABELS.get(msg.get('mode'), msg.get('mode'))}", flush=True)
             if msg.get("pendingInputs"):
@@ -1024,6 +1615,7 @@ def stream_session(
             ev = msg.get("event") or {}
             seq = ev.get("seq")
             is_replay = replay_cursor is not None and isinstance(seq, int) and seq <= replay_cursor
+            note_turn_end(ev)
             if tracker is not None:
                 et = ev.get("type")
                 if et == "turn/start":
@@ -1036,9 +1628,10 @@ def stream_session(
                 rendered = format_event_line(ev, verbose=verbose)
                 if rendered:
                     print(rendered, flush=True)
+                    summary_state.note_output()
                 code = check_guard_non_summary(ev, count_guard=not is_replay)
             if tracker is not None and ev.get("type") == "turn/end":
-                tracker.on_turn_end()
+                tracker.on_turn_end(summary_state.modified_files)
             return code
         if mtype == "agent/status":
             if verbose:
@@ -1054,9 +1647,13 @@ def stream_session(
             print(f"[监听结束] reason={reason}", flush=True)
             if reason == "dispose":
                 print("（DSH 侧插件正在热关闭，连接被主动断开；这是正常退出，不是故障）", flush=True)
+            elif reason == "approval-required":
+                print("（有待审批操作，回答或拒绝后可继续 watch）", flush=True)
+                return 4
             elif reason == "question-required":
                 print("（Agent 正在提问，等待用户/桌面版回答；回答后可继续 watch 或 send --steer）", flush=True)
-            return 0
+                return 5
+            return finish_code(0)
         return None
 
     try:
@@ -1080,7 +1677,7 @@ def stream_session(
                     return code
         if summary and summary_state is not None:
             summary_state.flush_final()
-        return 0
+        return finish_code(0)
     except KeyboardInterrupt:
         return 0
     except urllib.error.HTTPError as e:
@@ -1101,7 +1698,7 @@ def stream_session(
     finally:
         if log_handle is not None:
             log_handle.close()
-    return 0
+    return finish_code(0)
 
 
 # ---------------------------------------------------------------------------
@@ -1286,6 +1883,12 @@ def _pick_fallback_effort(current: str, supported: list[str]) -> str | None:
 
 def apply_effort_with_fallback(base_url: str, sid: str, effort: str, *, return_response: bool = False):
     path = f"/sessions/{urllib.parse.quote(sid, safe='')}/model"
+    cached = _HEALTH_EFFORTS.get(base_url)
+    if cached and effort not in cached:
+        fallback = _pick_fallback_effort(effort, cached)
+        if fallback and fallback != effort:
+            print(f"⚠️ 模型不支持 effort={effort}，已自动降级为 {fallback}", flush=True)
+            effort = fallback
     try:
         model_res = api_request(base_url, "POST", path, {"reasoningEffort": effort})
         return (effort, model_res) if return_response else effort
@@ -1320,6 +1923,23 @@ def delete_input_file(path: str | None) -> None:
         print(f"⚠️ 已发送，但删除输入文件失败 {path}: {e}", file=sys.stderr)
 
 
+def permission_applied_text(res: dict) -> str | None:
+    perm = res.get("permission") if isinstance(res, dict) else None
+    if not isinstance(perm, dict):
+        return None
+    outcome = perm.get("outcome")
+    if not isinstance(outcome, dict):
+        return None
+    result = outcome.get("result")
+    if not isinstance(result, dict):
+        return None
+    text = result.get("text")
+    if not isinstance(text, str):
+        return None
+    text = text.strip()
+    return text or None
+
+
 def cmd_new(args) -> None:
     body: dict = {"cwd": os.path.abspath(args.cwd or os.getcwd())}
     if args.preset:
@@ -1340,8 +1960,10 @@ def cmd_new(args) -> None:
     print(f"sessionId: {sid}")
     print(f"workspaceId: {res.get('workspaceId')}")
     print(f"cwd: {res.get('cwd')}")
+    if getattr(args, "preset", None):
+        print(f"presetRequested: {args.preset}")
     if res.get("agentPreset"):
-        print(f"preset: {res.get('agentPreset')}")
+        print(f"presetApplied(host): {res.get('agentPreset')}")
     model_info = (res.get("model") or {}).get("selected") if isinstance(res.get("model"), dict) else None
     if isinstance(model_info, dict):
         prov = model_info.get("provider") or "?"
@@ -1349,6 +1971,21 @@ def cmd_new(args) -> None:
         eff = model_info.get("reasoningEffort")
         eff_str = f" (effort={eff})" if eff is not None else ""
         print(f"model: {prov}/{mod}{eff_str}")
+    if getattr(args, "permission", None):
+        print(f"permissionRequested: {args.permission}")
+    applied = permission_applied_text(res)
+    if applied:
+        print(f"permissionApplied: {applied}")
+
+
+def listen_kwargs(args) -> dict:
+    return {
+        "exit_on_approval": bool(getattr(args, "exit_on_approval", True)),
+        "pause_on_max_tools": bool(getattr(args, "pause_on_max_tools", False)),
+        "heartbeat_tools": int(getattr(args, "heartbeat_tools", 15)),
+        "heartbeat_secs": int(getattr(args, "heartbeat_secs", 30)),
+        "diff_scope": getattr(args, "diff_scope", "session") or "session",
+    }
 
 
 def cmd_send(args) -> int:
@@ -1395,6 +2032,7 @@ def cmd_send(args) -> int:
             max_tools=args.max_tools,
             max_reply_chars=getattr(args, "max_reply_chars", 2500),
             diff_stat=getattr(args, "diff_stat", None),
+            **listen_kwargs(args),
         )
     return 0
 
@@ -1460,12 +2098,15 @@ def cmd_run(args) -> int:
         max_tools=args.max_tools,
         max_reply_chars=getattr(args, "max_reply_chars", 2500),
         diff_stat=getattr(args, "diff_stat", None),
+        **listen_kwargs(args),
     )
 
 
 def cmd_watch(args) -> int:
     since = args.since
-    if getattr(args, "from_cursor", False):
+    fc = getattr(args, "from_cursor", None)
+    used_from_cursor = fc not in (None, False)
+    if used_from_cursor and not (isinstance(fc, str) and fc.isdigit()):
         res = api_request(args.url, "GET", f"/sessions/{urllib.parse.quote(args.sid, safe='')}/state")
         st = res.get("state") if isinstance(res, dict) and isinstance(res.get("state"), dict) else (res if isinstance(res, dict) else {})
         cursor = st.get("cursor")
@@ -1485,6 +2126,9 @@ def cmd_watch(args) -> int:
                     print(f"⚠️ 当前有待处理输入/审批: {pending}", flush=True)
                 print("[监听结束] reason=idle", flush=True)
             return 0
+    elif used_from_cursor:
+        since = int(fc)
+    reattached = since if used_from_cursor and isinstance(since, int) and since >= 0 else None
     return stream_session(
         args.url,
         args.sid,
@@ -1498,6 +2142,8 @@ def cmd_watch(args) -> int:
         max_tools=args.max_tools,
         max_reply_chars=getattr(args, "max_reply_chars", 2500),
         diff_stat=getattr(args, "diff_stat", None),
+        reattached_from_cursor=reattached,
+        **listen_kwargs(args),
     )
 
 
@@ -1518,7 +2164,7 @@ def cmd_log(args) -> None:
             print(line)
 
 
-def cmd_cmd(args) -> None:
+def cmd_cmd(args) -> int:
     line = " ".join(args.command_parts).strip()
     if not line.startswith("/"):
         line = "/" + line
@@ -1529,6 +2175,11 @@ def cmd_cmd(args) -> None:
         {"line": line},
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
+    outcome = res.get("outcome") if isinstance(res, dict) else None
+    result = outcome.get("result") if isinstance(outcome, dict) else None
+    if isinstance(result, dict) and result.get("kind") == "error":
+        return 1
+    return 0
 
 
 def cmd_rename(args) -> None:
@@ -1567,6 +2218,150 @@ def cmd_model(args) -> None:
         body,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def _state_row(sid: str, payload: dict) -> tuple:
+    st = payload.get("state") if isinstance(payload.get("state"), dict) else payload
+    if not isinstance(st, dict):
+        st = {}
+    running = st.get("running")
+    if running is None:
+        running = payload.get("running")
+    if running:
+        status = "运行中"
+    elif st.get("blank") or payload.get("blank"):
+        status = "空白"
+    else:
+        status = "空闲"
+    cursor = st.get("cursor")
+    if cursor is None:
+        cursor = payload.get("cursor", "-")
+    pending = st.get("pendingInput")
+    if pending is None:
+        pending = st.get("pendingInputs")
+    if pending is None:
+        pending = payload.get("pendingInputs")
+    if isinstance(pending, list):
+        pending = len(pending) if pending else "-"
+    if not pending:
+        pending = "-"
+    title = extract_title(payload if isinstance(payload, dict) else {})
+    if title == "-":
+        title = extract_title(st)
+    title = (title or "-").replace("\n", " ")[:22]
+    return sid, status, cursor, pending, title
+
+
+def _print_state_table(rows: list) -> None:
+    print(f"{'SESSION ID':<46} {'状态':<6} {'CURSOR':<8} {'待处理':<8} 标题")
+    for sid, status, cursor, pending, title in rows:
+        print(f"{sid:<46} {status:<6} {str(cursor):<8} {str(pending):<8} {title}")
+
+
+def cmd_states(args) -> int:
+    sids = [s for s in (getattr(args, "sids", None) or []) if s]
+    body: dict = {}
+    if sids:
+        body["sessionIds"] = sids
+    if getattr(args, "active", False):
+        body["activeOnly"] = True
+    res = None
+    try:
+        res = api_request(args.url, "POST", "/sessions/states", body or None)
+    except BridgeError as e:
+        if getattr(e, "status", None) != 404:
+            raise
+    rows = []
+    if isinstance(res, dict):
+        items = res.get("items") or res.get("sessions") or res.get("states") or []
+        if isinstance(items, dict):
+            items = [
+                {"sessionId": key, **(val if isinstance(val, dict) else {})}
+                for key, val in items.items()
+            ]
+        for it in items:
+            if isinstance(it, dict):
+                rows.append(_state_row(str(it.get("sessionId") or it.get("sid") or "?"), it))
+    else:
+        if not sids:
+            listed = api_request(args.url, "GET", "/sessions")
+            for it in listed.get("items") or []:
+                if not isinstance(it, dict):
+                    continue
+                if getattr(args, "active", False) and not it.get("running"):
+                    continue
+                sid = it.get("sessionId")
+                if sid:
+                    sids.append(sid)
+        for sid in sids:
+            one = api_request(args.url, "GET", f"/sessions/{urllib.parse.quote(sid, safe='')}/state")
+            rows.append(_state_row(sid, one if isinstance(one, dict) else {}))
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "items": [
+                {"sessionId": a, "status": b, "cursor": c, "pending": d, "title": e}
+                for a, b, c, d, e in rows
+            ]
+        }, ensure_ascii=False, indent=2))
+        return 0
+    _print_state_table(rows)
+    return 0
+
+
+def cmd_preflight(args) -> int:
+    directory = os.path.abspath(getattr(args, "cwd", None) or os.getcwd())
+    lines: list[tuple[str, str]] = []
+    try:
+        health = api_request(args.url, "GET", "/health", timeout=10)
+        lines.append(("桥接", "在线"))
+        lines.append(("闸门", str(health.get("mode") or "-")))
+        allowed = health.get("allowedWorkspaces")
+        if isinstance(allowed, list) and allowed:
+            whitelist = f"{len(allowed)} 条"
+        elif isinstance(allowed, list):
+            whitelist = "未限制"
+        else:
+            whitelist = "未上报"
+        lines.append(("白名单", whitelist))
+    except BridgeError as e:
+        lines.append(("桥接", "离线"))
+        lines.append(("闸门", "-"))
+        lines.append(("白名单", "-"))
+        first = str(e).splitlines()[0] if str(e) else "未知错误"
+        lines.append(("说明", first[:80]))
+    exists = os.path.isdir(directory)
+    lines.append(("目录", "存在" if exists else "不存在"))
+    lines.append(("可写", "是" if exists and os.access(directory, os.W_OK) else "否"))
+    git_ok = False
+    has_head = False
+    try:
+        inside = subprocess.run(
+            ["git", "-C", directory, "rev-parse", "--is-inside-work-tree"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        git_ok = inside.returncode == 0 and (inside.stdout or "").strip() == "true"
+        if git_ok:
+            head = subprocess.run(
+                ["git", "-C", directory, "rev-parse", "--verify", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            has_head = head.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        git_ok = False
+        has_head = False
+    lines.append(("Git", "是" if git_ok else "否"))
+    lines.append(("HEAD", "有" if has_head else "无"))
+    if getattr(args, "json", False):
+        print(json.dumps({key: value for key, value in lines}, ensure_ascii=False, indent=2))
+        return 0
+    print(f"{'检查项':<8} 结果")
+    for key, value in lines:
+        print(f"{key:<8} {value}")
+    return 0
 
 
 def add_supervision_args(sp: argparse.ArgumentParser) -> None:
@@ -1611,6 +2406,43 @@ def add_supervision_args(sp: argparse.ArgumentParser) -> None:
         action="store_false",
         help="关闭 diff-stat 输出",
     )
+    sp.add_argument(
+        "--diff-scope",
+        choices=("session", "repo"),
+        default="session",
+        help="diff-stat 范围：session 只统计本会话写过的路径，repo 用全仓 porcelain 差值",
+    )
+    sp.add_argument(
+        "--exit-on-approval",
+        dest="exit_on_approval",
+        action="store_true",
+        default=True,
+        help="收到 approval/asked 时以退出码 4 早退（默认开启）",
+    )
+    sp.add_argument(
+        "--no-exit-on-approval",
+        dest="exit_on_approval",
+        action="store_false",
+        help="审批提问时不早退，继续监听",
+    )
+    sp.add_argument(
+        "--pause-on-max-tools",
+        action="store_true",
+        help="触发 --max-tools 时 POST /sessions/<sid>/cancel",
+    )
+    sp.add_argument(
+        "--heartbeat-tools",
+        type=int,
+        default=15,
+        help="摘要模式每累计 N 次工具调用打印一行进度（0=关闭）",
+    )
+    sp.add_argument(
+        "--heartbeat-secs",
+        type=int,
+        default=30,
+        help="摘要模式距上次输出超过 N 秒打印一行进度（0=关闭）",
+    )
+    sp.set_defaults(exit_on_approval=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1676,7 +2508,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("sid", help="完整 sessionId")
     sp.add_argument("--exit-on-idle", action="store_true", help="本轮结束后自动退出")
     sp.add_argument("--since", type=int, default=-1, help="只显示 seq 大于该值的事件")
-    sp.add_argument("--from-cursor", action="store_true", help="先从 GET /sessions/<sid>/state 取 cursor 作为 since")
+    sp.add_argument("--from-cursor", nargs="?", const="auto", default=None, help="Resume from the state cursor, or pass a non-negative integer")
     sp.add_argument("-v", "--verbose", action="store_true", help="显示思考与工具结果详情")
     add_supervision_args(sp)
     sp.set_defaults(func=cmd_watch)
@@ -1685,9 +2517,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("sid", help="完整 sessionId")
     sp.set_defaults(func=cmd_state)
 
+    sp = sub.add_parser("states", parents=[common], help="批量查看会话状态（旧桥接无 /sessions/states 时逐个回退）")
+    sp.add_argument("sids", nargs="*", help="会话 ID，省略则查询可见会话")
+    sp.add_argument("--active", action="store_true", help="只看运行中的会话")
+    sp.set_defaults(func=cmd_states)
+
+    sp = sub.add_parser("preflight", parents=[common], help="检查桥接、闸门、白名单、目录与 Git")
+    sp.add_argument("-C", "--cwd", help="要体检的目录（默认当前目录）")
+    sp.set_defaults(func=cmd_preflight)
+
     sp = sub.add_parser("log", parents=[common], help="查看会话历史记录")
     sp.add_argument("sid", help="完整 sessionId")
-    sp.add_argument("-n", "--limit", type=int, default=30, help="最多拉取消息数")
+    sp.add_argument("-n", "--limit", "--tail", dest="limit", type=int, default=30, help="最多拉取消息数（--tail 为 -n/--limit 的别名）")
     sp.add_argument("-v", "--verbose", action="store_true", help="显示思考与工具结果详情")
     sp.set_defaults(func=cmd_log)
 
@@ -1716,9 +2557,44 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main() -> int:
+def normalize_watch_from_cursor(argv: list[str]) -> list[str]:
+    """Keep a bare --from-cursor from swallowing the next token."""
+    out: list[str] = []
+    seen_watch = False
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "watch" and not seen_watch:
+            seen_watch = True
+            out.append(tok)
+            i += 1
+            continue
+        if seen_watch and tok == "--from-cursor":
+            nxt = argv[i + 1] if i + 1 < len(argv) else None
+            if nxt is not None and nxt.isdigit():
+                out.extend(["--from-cursor", nxt])
+                i += 2
+            else:
+                out.extend(["--from-cursor", "auto"])
+                i += 1
+            continue
+        if seen_watch and tok.startswith("--from-cursor="):
+            val = tok.split("=", 1)[1]
+            if val.isdigit() or val == "auto":
+                out.extend(["--from-cursor", val])
+            else:
+                out.extend(["--from-cursor", "auto"])
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args()
+    raw = list(sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(normalize_watch_from_cursor(raw))
     try:
         ret = args.func(args)
         return int(ret or 0)

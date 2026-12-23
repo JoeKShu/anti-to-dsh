@@ -272,7 +272,7 @@ window.__ModuleLoader__.load({
       }, [busy, confirmRotate, refresh]);
 
       const header = h("div", { style: theme.row },
-        h("strong", null, "anti-to-dsh-bridge v" + (data && data.version ? data.version : "3.2.0")),
+        h("strong", null, "anti-to-dsh-bridge v" + (data && data.version ? data.version : "3.3.1")),
         h("span", { style: theme.badge }, "● 运行中"),
         data ? h("span", { style: theme.muted }, "http://" + (data.listeningHost || data.host) + ":" + (data.listeningPort || data.port)) : null,
         data ? h("span", { style: theme.muted }, "活跃流：" + (data.activeStreams || 0)) : null,
