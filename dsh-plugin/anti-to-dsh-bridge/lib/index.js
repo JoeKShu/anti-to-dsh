@@ -9,7 +9,7 @@ export const name = "anti-to-dsh-bridge";
 export const inject = ["sessionController", "workspaceController"];
 
 export const PLUGIN_ID = "anti-to-dsh-bridge";
-export const PLUGIN_VERSION = "3.3.1";
+export const PLUGIN_VERSION = "3.4.0";
 
 export const Config = z.object({
   mode: z
@@ -55,6 +55,46 @@ const MODE_FULL = "full";
 const MODE_READONLY = "readonly";
 const MODE_PAUSED = "paused";
 const MODES = [MODE_FULL, MODE_READONLY, MODE_PAUSED];
+
+const SESSION_ACTIVITY_MAX = 512;
+const ACTIVITY_WRITE_TOOLS = new Set([
+  "write",
+  "edit",
+  "apply_patch",
+  "write_file",
+  "edit_file",
+  "create_file",
+  "ops_write_file",
+  "ops_edit_file",
+  "ops_create_file",
+  "ops_apply_patch",
+]);
+const ACTIVITY_COMMAND_TOOLS = new Set(["pwsh", "bash", "ops_bash", "run_code"]);
+
+function activityPhaseForEvent(ev) {
+  if (!ev || typeof ev !== "object") return null;
+  switch (ev.type) {
+    case "turn/start":
+      return "thinking";
+    case "assistant/message":
+      return "summarizing";
+    case "tool/call": {
+      const toolName = ev.data?.name;
+      if (toolName === "ask_user_question") return "waiting-question";
+      if (ACTIVITY_WRITE_TOOLS.has(toolName)) return "editing";
+      if (ACTIVITY_COMMAND_TOOLS.has(toolName)) return "verifying";
+      return "thinking";
+    }
+    case "ask_user_question":
+      return "waiting-question";
+    case "approval/asked":
+      return "waiting-approval";
+    case "turn/end":
+      return "idle";
+    default:
+      return null;
+  }
+}
 
 const CONTROL_FILE_NAME = ".anti-to-dsh-control.json";
 const TOKEN_FILE_NAME = ".anti-to-dsh-token";
@@ -579,7 +619,43 @@ export function apply(ctx, config = {}) {
   const streamResponses = new Set();
   /** sessionId -> { cwd, at } short-lived cache used by the allow-list */
   const cwdCache = new Map();
+  /** sessionId -> { lastEventType, lastActivityAt, lastToolName, phase } (LRU, max 512) */
+  const sessionActivity = new Map();
   let disposeApprovalWatch = null;
+
+  function touchSessionActivity(sessionId, ev) {
+    const key = String(sessionId);
+    const prev = sessionActivity.get(key) || {};
+    const nextPhase = activityPhaseForEvent(ev);
+    const next = {
+      lastEventType: ev?.type ?? prev.lastEventType ?? null,
+      lastActivityAt: new Date().toISOString(),
+      lastToolName: ev?.type === "tool/call" ? (ev.data?.name ?? null) : (prev.lastToolName ?? null),
+      phase: nextPhase ?? prev.phase ?? null,
+    };
+    if (sessionActivity.has(key)) sessionActivity.delete(key);
+    sessionActivity.set(key, next);
+    while (sessionActivity.size > SESSION_ACTIVITY_MAX) {
+      const oldest = sessionActivity.keys().next().value;
+      if (oldest === undefined) break;
+      sessionActivity.delete(oldest);
+    }
+  }
+
+  function sessionActivityFields(sessionId, running, pendingInput) {
+    const act = sessionActivity.get(String(sessionId));
+    let phase;
+    if (running === false) phase = "idle";
+    else if (pendingHasApproval(pendingInput)) phase = "waiting-approval";
+    else if (pendingHasQuestion(pendingInput)) phase = "waiting-question";
+    else phase = act?.phase || "thinking";
+    return {
+      phase,
+      lastEventType: act?.lastEventType ?? null,
+      lastActivityAt: act?.lastActivityAt ?? null,
+      lastToolName: act?.lastToolName ?? null,
+    };
+  }
 
   const log = (level, msg) => {
     try {
@@ -595,6 +671,7 @@ export function apply(ctx, config = {}) {
       if (!sid || !event) return;
       const ev = unwrapRecord(event);
       if (!ev || typeof ev !== "object" || !ev.type) return;
+      touchSessionActivity(sid, ev);
       const summary = summarizeEvent(ev);
       if (ev.type === "approval/asked") rememberApproval(sid, summary);
       else if (ev.type === "approval/decided" || ev.type === "turn/end") clearApproval(sid);
@@ -1355,6 +1432,8 @@ export function apply(ctx, config = {}) {
         commandsExecute: Boolean((ctx.get?.("commands") ?? ctx.commands)?.execute),
         configSchema: true,
         batchStates: true,
+        activityPhase: true,
+        dsh040: true,
         settingsForm: Boolean(
           (() => {
             try {
@@ -1543,13 +1622,20 @@ export function apply(ctx, config = {}) {
             log("warn", `setSessionModel failed after creating ${sessionId}: ${err?.message || err}`);
           }
         }
+        const createdAgentPreset = created.agentPreset || null;
+        const permissionNote =
+          body.permission === "read-only" &&
+          String(createdAgentPreset ?? "").includes("unrestricted")
+            ? "宿主内部预设名为 unrestricted-child-*；实际只读门禁由 /permission read-only 控制"
+            : null;
         return sendJson(res, 200, {
           ok: true,
           sessionId,
           workspaceId: workspaceId || null,
           cwd,
-          agentPreset: created.agentPreset || null,
+          agentPreset: createdAgentPreset,
           permission: permissionResult,
+          ...(permissionNote ? { permissionNote } : {}),
           ...(body.permission ? { permissionMode: String(body.permission), permissionRequested: String(body.permission) } : {}),
           ...(body.agentPreset ? { presetRequested: String(body.agentPreset) } : {}),
           ...(modelWarning
@@ -1605,15 +1691,18 @@ export function apply(ctx, config = {}) {
           const sessionId = String(s.sessionId);
           try {
             const state = preloaded.get(sessionId) ?? (await ctx.sessionController.state({ sessionId }, ac.signal));
+            const running = state?.running ?? s.running ?? false;
+            const pendingInput = normalizePendingInput(state?.pendingInput);
             items.push({
               sessionId,
               title: state?.title ?? s.title ?? s.projections?.values?.title ?? null,
               cwd: state?.cwd ?? s.cwd ?? null,
-              running: state?.running ?? s.running ?? false,
+              running,
               blank: state?.blank ?? s.blank ?? null,
               cursor: state?.cursor ?? s.cursor ?? null,
-              pendingInput: normalizePendingInput(state?.pendingInput),
+              pendingInput,
               pendingInputs: structurePendingInputs(getPendingInputs(ctx, sessionId)),
+              ...sessionActivityFields(sessionId, running, pendingInput),
             });
           } catch (err) {
             items.push({ sessionId, error: formatError(err) });
@@ -1646,12 +1735,14 @@ export function apply(ctx, config = {}) {
         // GET /sessions/:id/state
         if (method === "GET" && (action === "state" || action === "")) {
           const state = await ctx.sessionController.state({ sessionId }, ac.signal);
+          const pendingInput = normalizePendingInput(state?.pendingInput);
           auditEntry.summary = `running=${state?.running ?? "?"} cursor=${state?.cursor ?? "?"}`;
           return sendJson(res, 200, {
             ok: true,
             sessionId,
             state,
             pendingInputs: structurePendingInputs(getPendingInputs(ctx, sessionId)),
+            ...sessionActivityFields(sessionId, state?.running, pendingInput),
           });
         }
 
@@ -1747,7 +1838,9 @@ export function apply(ctx, config = {}) {
         // POST /sessions/:id/cancel
         if (method === "POST" && action === "cancel") {
           auditEntry.summary = "取消当前 turn";
-          const result = await ctx.sessionController.cancel({ sessionId });
+          // DSH 0.4.0-rc.1 cancel() 为同步方法；兼容旧版可能返回 Promise，不假设 thenable。
+          const cancelResult = ctx.sessionController.cancel({ sessionId });
+          const result = cancelResult && typeof cancelResult.then === "function" ? await cancelResult : cancelResult;
           return sendJson(res, 200, { ok: true, sessionId, result });
         }
 
@@ -2061,6 +2154,7 @@ export function apply(ctx, config = {}) {
     }
     pendingApprovals.clear();
     recentCalls.clear();
+    sessionActivity.clear();
 
     try {
       server.closeAllConnections?.();

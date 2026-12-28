@@ -1,4 +1,4 @@
-# anti-to-dsh-bridge v3.3.1
+# anti-to-dsh-bridge v3.4.0
 
 把 DeepSeek Harness（DSH）桌面版/网页版变成一个可以被 **Google Antigravity** 实时指挥的"执行端"：
 Antigravity 通过本机回环 HTTP + NDJSON 事件流，直接在 **DSH 自己进程内** 新建会话、下发任务、
@@ -67,7 +67,7 @@ curl -H "Authorization: Bearer $(cat ~/.dsh/.anti-to-dsh-token)" http://127.0.0.
 ```
 
 返回 `plugin: "anti-to-dsh-bridge"`、`version`、`hostVersion`、`mode`、`allowedWorkspaces`、`defaultModel`（含 `provider` / `model` / `reasoningEffort` / `supportedEfforts`）、`supportedEfforts`、`lastRequestAt`、`sessionsCount`、
-`pendingInputs`、`capabilities`（含 `selectModel` / `workspaceCreate` / `commandsExecute` / `configSchema`）等字段。
+`pendingInputs`、`capabilities`（含 `selectModel` / `workspaceCreate` / `commandsExecute` / `configSchema` / `activityPhase` / `dsh040`）等字段。
 `defaultModel` 通过 `agentDefaultModel.currentSelection()` 读取，并以 1500ms 超时保护解析模型支持的 effort 档位；无法读取时为 `null`。
 `/health` 不受三态闸门影响，因此熔断状态下仍可探活。
 
@@ -79,8 +79,16 @@ curl -H "Authorization: Bearer $(cat ~/.dsh/.anti-to-dsh-token)" http://127.0.0.
 - `POST /sessions` 保留 `agentPreset` / `permission` / `permissionMode`。传入 `permission` 时额外回显 `permissionRequested`（`String(permission)`）；传入 `agentPreset` 时额外回显 `presetRequested`（`String(agentPreset)`），与宿主返回值分开。
 - `GET /sessions/:id/stream` 在 `exitOnIdle=1` 时，实时 `approval/asked` 以及初始 `pendingInput` 含 `approval` 都以 `approval-required` 收尾，不再笼统返回 `input-required`。
 
+## 新增字段与能力（3.4.0）
+
+- 运行阶段与活动时间戳：插件在内存维护 `sessionActivity`（`sessionId -> { lastEventType, lastActivityAt, lastToolName, phase }`，上限 512 条 LRU，`dispose` 清理），复用现有 `session/event` 监听更新。`GET /sessions/:id/state` 顶层与 `POST /sessions/states` 每个 `items` 条目均附带 `phase`、`lastEventType`、`lastActivityAt`（ISO 字符串）、`lastToolName`。`phase` 优先规则：`running === false` → `idle`；`pendingInput` 含 `approval` → `waiting-approval`；含 `question` → `waiting-question`；否则取缓存阶段，缺省 `thinking`。事件映射：`turn/start` → `thinking`，`assistant/message` → `summarizing`，`tool/call` 中写类工具 → `editing`、命令/测试类工具 → `verifying`、其余 → `thinking`，`approval/asked` → `waiting-approval`，`ask_user_question` → `waiting-question`，`turn/end` → `idle`。
+- `GET /health` 的 `capabilities` 新增 `activityPhase: true` 与 `dsh040: true`。
+- `POST /sessions` 只读标签透明化：保留 `agentPreset` / `presetRequested` / `permission` / `permissionMode` / `permissionRequested`；当 `permission === "read-only"` 且宿主返回的 `agentPreset` 含 `unrestricted` 时，额外附加 `permissionNote` 说明宿主内部预设名为 `unrestricted-child-*`，实际只读门禁由 `/permission read-only` 控制。
+- 适配 DSH `0.4.0-rc.1`：`sessionController.cancel({ sessionId })` 的同步返回值与旧版 Promise 返回值均安全处理，不假设其一定为 Promise。
+
 ## 版本
 
+- 3.4.0 — 统一版本号；`package.json` 的 `dshReleases` 补充 `0.3.0-rc.5`；新增运行阶段 `phase` 与活动时间戳字段（`lastEventType` / `lastActivityAt` / `lastToolName`，`sessionActivity` 上限 512 条 LRU）；`/health` 的 `capabilities` 增加 `activityPhase` 与 `dsh040`；`POST /sessions` 只读场景补充 `permissionNote`；适配 DSH `0.4.0-rc.1` 同步 `cancel()`。
 - 3.3.1 — `POST /sessions/states` 同时识别 `active` 与 `activeOnly`；`title` 增加 `projections.values.title` 回退。`POST /sessions` 在保留 `agentPreset` / `permission` / `permissionMode` 的同时，额外回显 `permissionRequested` 与 `presetRequested`。
 - 3.3.0 — 审批摘要增加 `command` 预览与 `callId` 回填；`pendingInputs` 结构化并可补齐未决审批；新增只读放行的 `POST /sessions/states`；`POST /sessions` 成功设置权限时回显 `permissionMode`；事件流对未决审批返回 `approval-required`。兼容 DSH `0.3.0-rc.3` / `0.3.0-rc.4`。
 - 3.2.0 — `/health` 新增 `defaultModel` 与 `supportedEfforts`（1500ms 超时保护）；`setSessionModel` 对不支持的 effort 返回 `400 bridge/unsupported-effort` 并附 `supportedEfforts`；`POST /sessions` 在 effort 设置失败时仍返回 200（附 `model: null` 与 `modelWarning`）；Antigravity 侧 CLI/SKILL 同步升级到 3.2.0，新增 `--file/--delete-file`、`--diff-stat/--no-diff-stat`、`--max-reply-chars`、`--from-cursor`、`--exit-on-idle`、`status --compact`，`SKILL.md` 瘦身并拆出 `REFERENCE.md`。

@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
@@ -34,7 +35,7 @@ import urllib.request
 from pathlib import Path
 
 DSH_HOME = Path(os.environ.get("DSH_HOME") or (Path.home() / ".dsh"))
-CLI_VERSION = "3.3.1"
+CLI_VERSION = "3.4.0"
 DEFAULT_URL = os.environ.get("DSH_BRIDGE_URL", "http://127.0.0.1:3089").rstrip("/")
 TOKEN_FILE = Path(os.environ.get("DSH_BRIDGE_TOKEN_FILE") or (DSH_HOME / ".anti-to-dsh-token"))
 EFFORT_CHOICES = ["off", "low", "medium", "high", "xhigh", "max"]
@@ -458,6 +459,41 @@ def extract_modified_paths(tool_name: str | None, arguments) -> list[str]:
     return _dedupe_paths(paths)
 
 
+READ_TOOL_NAMES = {"read", "ops_read_files", "ops_inspect_local_file"}
+
+
+def extract_read_paths(tool_name: str | None, arguments) -> list[str]:
+    name = (tool_name or "").lower()
+    if name not in READ_TOOL_NAMES:
+        return []
+    parsed = parse_json_maybe(arguments)
+    paths: list[str] = []
+
+    def collect(obj) -> None:
+        if isinstance(obj, dict):
+            for key in ("path", "file_path", "filePath", "file", "filename", "target_file", "targetFile", "target"):
+                val = obj.get(key)
+                if isinstance(val, str) and val.strip():
+                    paths.append(val.strip())
+            for key in ("files", "paths", "items"):
+                val = obj.get(key)
+                if isinstance(val, list):
+                    for item in val:
+                        if isinstance(item, str):
+                            s = item.strip()
+                            if s:
+                                paths.append(s)
+                        else:
+                            collect(item)
+        elif isinstance(obj, str):
+            s = obj.strip()
+            if s and "\n" not in s and len(s) < 512:
+                paths.append(s)
+
+    collect(parsed)
+    return _dedupe_paths(paths)
+
+
 def format_usage(usage) -> str:
     if not isinstance(usage, dict):
         return str(usage)
@@ -550,6 +586,8 @@ class DiffStatTracker:
         self._tmp_files: list[str] = []
         self.snap_file_max = 2 * 1024 * 1024
         self.snap_total_max = 32 * 1024 * 1024
+        self.new_file_text_max = 2 * 1024 * 1024
+        self._new_untracked_count = 0
 
     def _unavailable(self, reason: str) -> None:
         msg = " ".join(str(reason).split()) or "未知原因"
@@ -744,6 +782,7 @@ class DiffStatTracker:
     def _release_snapshots(self) -> None:
         self.turn_snapshots.clear()
         self._snapshot_bytes = 0
+        self._new_untracked_count = 0
         temps = list(self._tmp_files)
         self._tmp_files.clear()
         for path in temps:
@@ -802,6 +841,29 @@ class DiffStatTracker:
         warned.add(rel)
         print(f"⚠️ [隐藏文件] 检测到未跟踪点文件: {rel}（审校清单，勿误提交）", flush=True)
 
+    def _new_file_note(self, rel: str) -> str:
+        abs_p = self._abs_rel(rel)
+        try:
+            size = os.path.getsize(abs_p)
+        except OSError:
+            return ""
+        if size > self.new_file_text_max:
+            return f" ({size} bytes)"
+        data = self._read_bytes(abs_p)
+        if data is None:
+            return ""
+        if b"\x00" in data:
+            return f" ({len(data)} bytes)"
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return f" ({len(data)} bytes)"
+        return f" ({len(text.splitlines())} lines)"
+
+    def _print_new_file(self, rel: str) -> None:
+        self._new_untracked_count += 1
+        print(f"+ 新增: {rel}{self._new_file_note(rel)}", flush=True)
+
     def _emit_turn_snapshots(self, hidden_warned: set[str]) -> None:
         stat_lines: list[str] = []
         index_lines: list[str] = []
@@ -811,7 +873,7 @@ class DiffStatTracker:
             exists = os.path.isfile(abs_p)
             if snap is None:
                 if exists:
-                    print(f"+ 新增: {rel}", flush=True)
+                    self._print_new_file(rel)
                     self._maybe_warn_hidden(rel, hidden_warned)
                 continue
             if isinstance(snap, bytes):
@@ -855,6 +917,11 @@ class DiffStatTracker:
     def on_turn_end(self, modified_files=None) -> None:
         try:
             self._on_turn_end_body(modified_files)
+            if self._new_untracked_count > 0:
+                print(
+                    f"⚠️ [新增未跟踪文件] 共 {self._new_untracked_count} 个（请审校确认无临时脚本/探针残留）",
+                    flush=True,
+                )
         finally:
             self.regex_paths = []
             self._release_snapshots()
@@ -930,7 +997,7 @@ class DiffStatTracker:
                     if rel in self.turn_snapshots:
                         continue
                     if self._is_truly_new(rel, delta_untracked, previous_untracked):
-                        print(f"+ 新增: {rel}", flush=True)
+                        self._print_new_file(rel)
         for rel in sorted(delta_untracked):
             self._maybe_warn_hidden(rel, hidden_warned)
 
@@ -998,13 +1065,35 @@ def format_tool_dist(counts: dict) -> str:
     return "工具分布: " + ", ".join(parts)
 
 
+def resume_watch_command(sid: str, cursor) -> str:
+    has_cursor = isinstance(cursor, int) and cursor >= 0
+    if os.name == "nt":
+        cur = str(cursor) if has_cursor else "auto"
+        return f"dsh-bridge.cmd watch {sid} --from-cursor {cur} --exit-on-idle --summary --max-tools 0"
+    inv = bridge_invocation()
+    if has_cursor:
+        return f"{inv} watch {sid} --from-cursor {cursor} --exit-on-idle --summary --max-tools 0"
+    return f"{inv} watch {sid} --from-cursor --exit-on-idle --summary --max-tools 0"
+
+
+EXIT_CODE_REASONS = {
+    2: "max-errors/sandbox",
+    3: "max-tools",
+    4: "approval-required",
+    5: "question-required",
+    6: "turn-error",
+    7: "aborted",
+    8: "idle-timeout",
+}
+
+
 class SummaryState:
     def __init__(
         self,
         max_errors: int = 0,
         max_tools: int = 0,
         verbose: bool = False,
-        max_reply_chars: int = 2500,
+        max_reply_chars: int = 0,
         sid: str = "<sid>",
         cwd: str | None = None,
         base_url: str | None = None,
@@ -1014,6 +1103,8 @@ class SummaryState:
         heartbeat_secs: int = 30,
         summary_heartbeat: bool = False,
         reattached_from_cursor: int | None = None,
+        idle_timeout_secs: int = 0,
+        whitelist: list[str] | None = None,
     ):
         self.max_errors = max_errors
         self.max_tools = max_tools
@@ -1028,6 +1119,10 @@ class SummaryState:
         self.heartbeat_secs = heartbeat_secs
         self.summary_heartbeat = summary_heartbeat
         self.reattached_from_cursor = reattached_from_cursor
+        self.idle_timeout_secs = idle_timeout_secs
+        self.whitelist = list(whitelist) if whitelist else None
+        self.saw_compress_in_turn = False
+        self.post_compress_reads: dict[str, int] = {}
         self.consecutive_errors = 0
         self.consecutive_soft_errors = 0
         self.tool_calls_in_turn = 0
@@ -1057,10 +1152,7 @@ class SummaryState:
         self.note_output()
 
     def _resume_hint(self) -> str:
-        inv = bridge_invocation()
-        if isinstance(self.cursor, int) and self.cursor >= 0:
-            return f"续接：{inv} watch {self.sid} --from-cursor {self.cursor} --exit-on-idle --summary"
-        return f"续接：{inv} watch {self.sid} --from-cursor --exit-on-idle --summary"
+        return f"续接：{resume_watch_command(self.sid, self.cursor)}"
 
     def _warn_max_tools(self, message: str) -> None:
         dist = format_tool_dist(self.turn_tool_counts)
@@ -1070,6 +1162,7 @@ class SummaryState:
         self.last_output_time = time.monotonic()
         self.tools_since_output = 0
         self.heartbeat_interval = self.heartbeat_secs
+        self.idle_since = self.last_output_time
 
     def note_cursor(self, value) -> None:
         if isinstance(value, int):
@@ -1087,12 +1180,25 @@ class SummaryState:
         dist = tuple(sorted(self.tool_counts.items()))
         return (self.step, total, dist, self.cursor)
 
-    def maybe_heartbeat(self) -> None:
-        if not self.summary_heartbeat:
-            return
-        if self.heartbeat_tools <= 0 and self.heartbeat_secs <= 0:
-            return
+    def maybe_heartbeat(self) -> int | None:
         now = time.monotonic()
+        total_now = sum(self.tool_counts.values())
+        if self.idle_timeout_secs > 0:
+            idle_base = self.idle_since if self.idle_since is not None else now
+            idle_now = int(now - idle_base)
+            if idle_now < 0:
+                idle_now = 0
+            if idle_now >= self.idle_timeout_secs:
+                cursor_now = self.cursor if self.cursor is not None else "?"
+                self._warn(
+                    f"已连续静止 {idle_now}s（达到 --idle-timeout-secs {self.idle_timeout_secs}s） "
+                    f"step={self.step} tools={total_now} cursor={cursor_now} {self._resume_hint()}"
+                )
+                return 8
+        if not self.summary_heartbeat:
+            return None
+        if self.heartbeat_tools <= 0 and self.heartbeat_secs <= 0:
+            return None
         sig = self._heartbeat_sig()
         total = sig[1]
         dist = format_tool_dist(self.tool_counts).replace("工具分布: ", "", 1)
@@ -1105,18 +1211,18 @@ class SummaryState:
         due_tools = self.heartbeat_tools > 0 and self.tools_since_output >= self.heartbeat_tools
         if changed:
             if not (due_tools or due_time):
-                return
+                return None
             self.heartbeat_interval = self.heartbeat_secs
             self.idle_since = now
             self._hb_sig = sig
             self.last_heartbeat_time = now
             self.tools_since_output = 0
             print(f"⏱️ [进度] step={self.step} tools={total} ({dist}) cursor={cursor}", flush=True)
-            return
+            return None
         if self.heartbeat_interval <= 0 or self.last_heartbeat_time is None:
-            return
+            return None
         if (now - self.last_heartbeat_time) < self.heartbeat_interval:
-            return
+            return None
         idle_base = self.idle_since if self.idle_since is not None else now
         idle = int(now - idle_base)
         if idle < 0:
@@ -1125,10 +1231,14 @@ class SummaryState:
         self.last_heartbeat_time = now
         cap = max(120, self.heartbeat_secs)
         self.heartbeat_interval = min(self.heartbeat_interval * 2, cap)
-        print(f"⏱️ [等待模型] idle={idle}s step={self.step} tools={total} cursor={cursor}", flush=True)
+        suffix = "（长思考预警：建议核查是否过度推演或改用 effort=low）" if idle >= 300 else ""
+        print(f"⏱️ [等待模型] idle={idle}s step={self.step} tools={total} cursor={cursor}{suffix}", flush=True)
+        return None
 
     def reset_turn(self) -> None:
         self.tool_calls_in_turn = 0
+        self.saw_compress_in_turn = False
+        self.post_compress_reads = {}
         self.consecutive_errors = 0
         self.consecutive_soft_errors = 0
         self._batch_had_soft = False
@@ -1140,6 +1250,39 @@ class SummaryState:
         self._batch_pending = 0
         self._batch_had_error = False
         self._batch_step_id = None
+
+    def _in_whitelist(self, norm: str) -> bool:
+        if not self.whitelist:
+            return True
+        cwd = self.cwd or os.getcwd()
+        abs_norm = os.path.abspath(os.path.join(cwd, norm.replace("/", os.sep)))
+        fold = (lambda s: s.lower()) if os.name == "nt" else (lambda s: s)
+        cmp_norm = fold(abs_norm.replace("\\", "/"))
+        for entry in self.whitelist:
+            raw = str(entry).strip()
+            if not raw:
+                continue
+            e = raw
+            if not os.path.isabs(e):
+                e = os.path.join(cwd, e)
+            abs_e = os.path.abspath(e).replace("\\", "/").rstrip("/")
+            cmp_e = fold(abs_e)
+            if any(ch in cmp_e for ch in "*?["):
+                if fnmatch.fnmatch(cmp_norm, cmp_e):
+                    return True
+            elif cmp_norm == cmp_e or cmp_norm.startswith(cmp_e + "/"):
+                return True
+        return False
+
+    def _note_post_compress_read(self, raw_path: str) -> None:
+        norm = normalize_modified_path(raw_path, self.cwd)
+        if not norm:
+            return
+        key = norm.lower() if os.name == "nt" else norm
+        count = self.post_compress_reads.get(key, 0) + 1
+        self.post_compress_reads[key] = count
+        if count == 3:
+            self._out(f"⚠️ [重复读取] 压缩后已重复读取 {norm} 3 次，建议收窄上下文")
 
     def remember_modified(self, path: str) -> str | None:
         norm = normalize_modified_path(path, self.cwd)
@@ -1155,6 +1298,8 @@ class SummaryState:
                 return None
         self._file_keys.append(key)
         self.modified_files.append(norm)
+        if not self._in_whitelist(norm):
+            print(f"⚠️ [白名单越界] 修改了白名单外文件: {norm}", flush=True)
         return norm
 
     def _open_batch(self, ev: dict) -> None:
@@ -1179,6 +1324,12 @@ class SummaryState:
         if not count_guard:
             return None
         name = str(ev.get("name") or "?")
+        lname = name.lower()
+        if lname == "compress":
+            self.saw_compress_in_turn = True
+        elif self.saw_compress_in_turn and lname in READ_TOOL_NAMES:
+            for rp in extract_read_paths(name, ev.get("arguments")):
+                self._note_post_compress_read(rp)
         self.tool_calls_in_turn += 1
         self.tool_counts[name] = self.tool_counts.get(name, 0) + 1
         self.turn_tool_counts[name] = self.turn_tool_counts.get(name, 0) + 1
@@ -1343,7 +1494,7 @@ class SummaryState:
                     self._out(f"📝 [{label}] {shown}")
             code = self.observe_tool_call(ev, count_guard)
             if code is None:
-                self.maybe_heartbeat()
+                code = self.maybe_heartbeat()
             return code
 
         if t == "tool/result":
@@ -1365,7 +1516,7 @@ class SummaryState:
                 self._out(f"[#{seq} 工具结果] ✅ {str(out)[:300]}")
             code = self.observe_tool_result(ev, count_guard)
             if code is None:
-                self.maybe_heartbeat()
+                code = self.maybe_heartbeat()
             return code
 
         if t == "approval/asked":
@@ -1404,8 +1555,7 @@ class SummaryState:
             line = format_event_line(ev, verbose=True)
             if line:
                 self._out(line)
-        self.maybe_heartbeat()
-        return None
+        return self.maybe_heartbeat()
 
 
 # ---------------------------------------------------------------------------
@@ -1485,7 +1635,7 @@ def stream_session(
     log_file: str | None = None,
     max_errors: int = 0,
     max_tools: int = 0,
-    max_reply_chars: int = 2500,
+    max_reply_chars: int = 0,
     diff_stat: bool | None = None,
     diff_scope: str = "session",
     exit_on_approval: bool = True,
@@ -1493,6 +1643,8 @@ def stream_session(
     heartbeat_tools: int = 15,
     heartbeat_secs: int = 30,
     reattached_from_cursor: int | None = None,
+    idle_timeout_secs: int = 0,
+    whitelist: list[str] | None = None,
 ) -> int:
     if diff_stat is None:
         diff_stat = summary
@@ -1515,6 +1667,8 @@ def stream_session(
         heartbeat_secs=heartbeat_secs,
         summary_heartbeat=bool(summary),
         reattached_from_cursor=reattached_from_cursor,
+        idle_timeout_secs=idle_timeout_secs,
+        whitelist=whitelist,
     )
     if summary:
         log_path = build_summary_log_path(sid, log_file)
@@ -1570,24 +1724,22 @@ def stream_session(
                 summary_state._out(f"🗜️ [上下文压缩] seq=#{ev.get('seq', '?')}")
             code = summary_state.observe_tool_call(ev, count_guard)
             if code is None:
-                summary_state.maybe_heartbeat()
+                code = summary_state.maybe_heartbeat()
             return code
         if t == "tool/result":
             code = summary_state.observe_tool_result(ev, count_guard)
             if code is None:
-                summary_state.maybe_heartbeat()
+                code = summary_state.maybe_heartbeat()
             return code
         if t == "approval/asked":
             return summary_state.observe_approval(ev, count_guard)
-        summary_state.maybe_heartbeat()
-        return None
+        return summary_state.maybe_heartbeat()
 
     def handle_message(msg: dict) -> int | None:
         nonlocal replay_cursor
         mtype = msg.get("type")
         if mtype == "bridge/ping":
-            summary_state.maybe_heartbeat()
-            return None
+            return summary_state.maybe_heartbeat()
         if mtype == "bridge/ready":
             st = msg.get("state") or {}
             c = st.get("cursor")
@@ -1976,6 +2128,11 @@ def cmd_new(args) -> None:
     applied = permission_applied_text(res)
     if applied:
         print(f"permissionApplied: {applied}")
+    note = res.get("permissionNote")
+    if note:
+        print(f"（注：{str(note).strip()}）")
+    elif str(getattr(args, "permission", None) or "") == "read-only" and "unrestricted" in str(res.get("agentPreset") or ""):
+        print("（注：unrestricted-child-* 为宿主内部预设名；实际只读门禁由 permissionRequested 控制）")
 
 
 def listen_kwargs(args) -> dict:
@@ -1985,6 +2142,8 @@ def listen_kwargs(args) -> dict:
         "heartbeat_tools": int(getattr(args, "heartbeat_tools", 15)),
         "heartbeat_secs": int(getattr(args, "heartbeat_secs", 30)),
         "diff_scope": getattr(args, "diff_scope", "session") or "session",
+        "idle_timeout_secs": int(getattr(args, "idle_timeout_secs", 0) or 0),
+        "whitelist": getattr(args, "whitelist", None),
     }
 
 
@@ -2030,7 +2189,7 @@ def cmd_send(args) -> int:
             log_file=args.log_file,
             max_errors=args.max_errors,
             max_tools=args.max_tools,
-            max_reply_chars=getattr(args, "max_reply_chars", 2500),
+            max_reply_chars=getattr(args, "max_reply_chars", 0),
             diff_stat=getattr(args, "diff_stat", None),
             **listen_kwargs(args),
         )
@@ -2096,7 +2255,7 @@ def cmd_run(args) -> int:
         log_file=args.log_file,
         max_errors=args.max_errors,
         max_tools=args.max_tools,
-        max_reply_chars=getattr(args, "max_reply_chars", 2500),
+        max_reply_chars=getattr(args, "max_reply_chars", 0),
         diff_stat=getattr(args, "diff_stat", None),
         **listen_kwargs(args),
     )
@@ -2140,7 +2299,7 @@ def cmd_watch(args) -> int:
         log_file=args.log_file,
         max_errors=args.max_errors,
         max_tools=args.max_tools,
-        max_reply_chars=getattr(args, "max_reply_chars", 2500),
+        max_reply_chars=getattr(args, "max_reply_chars", 0),
         diff_stat=getattr(args, "diff_stat", None),
         reattached_from_cursor=reattached,
         **listen_kwargs(args),
@@ -2245,6 +2404,20 @@ def _state_row(sid: str, payload: dict) -> tuple:
         pending = len(pending) if pending else "-"
     if not pending:
         pending = "-"
+    phase = st.get("phase")
+    if phase is None:
+        phase = payload.get("phase")
+    phase = str(phase).strip() if phase not in (None, "") else ""
+    last_event = st.get("lastEventType")
+    if last_event is None:
+        last_event = payload.get("lastEventType")
+    last_event = str(last_event).strip() if last_event not in (None, "") else ""
+    if phase and last_event and last_event != phase:
+        tag = f"{phase}·{last_event}"
+    else:
+        tag = phase or last_event
+    if tag:
+        status = f"{status}({tag})"
     title = extract_title(payload if isinstance(payload, dict) else {})
     if title == "-":
         title = extract_title(st)
@@ -2390,8 +2563,20 @@ def add_supervision_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument(
         "--max-reply-chars",
         type=int,
-        default=2500,
-        help="摘要模式下最终回复最多保留的字符数（头 72%% + 尾 28%%；0=不截断）",
+        default=0,
+        help="摘要模式下最终回复最多保留的字符数（头 72%% + 尾 28%%；0=不截断，默认 0）",
+    )
+    sp.add_argument(
+        "--idle-timeout-secs",
+        type=int,
+        default=0,
+        help="连续静止超过 N 秒时早退（退出码 8；0=不超时）",
+    )
+    sp.add_argument(
+        "--whitelist",
+        nargs="+",
+        default=None,
+        help="允许修改的路径白名单（相对 cwd 或绝对路径）；越界仅打印非阻塞告警",
     )
     sp.add_argument(
         "--diff-stat",
@@ -2596,16 +2781,18 @@ def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(normalize_watch_from_cursor(raw))
     try:
-        ret = args.func(args)
-        return int(ret or 0)
+        rc = int(args.func(args) or 0)
     except BridgeError as e:
         lines = str(e).splitlines() or [""]
         print(f"dsh-bridge: {lines[0]}", file=sys.stderr)
         for extra in lines[1:]:
             print(f"  {extra}", file=sys.stderr)
-        return 1
+        rc = 1
     except KeyboardInterrupt:
-        return 130
+        rc = 130
+    if rc in EXIT_CODE_REASONS:
+        print(f"[退出码] code={rc} ({EXIT_CODE_REASONS[rc]})", flush=True)
+    return rc
 
 
 if __name__ == "__main__":

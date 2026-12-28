@@ -1,6 +1,6 @@
 {
   "name": "anti-to-dsh-bridge",
-  "version": "3.3.1",
+  "version": "3.4.0",
   "description": "Loopback HTTP/SSE bridge bundle that lets Antigravity orchestrate, supervise, steer and review DeepSeek Harness Desktop sessions in real time, with a three-state circuit breaker, workspace allow-list, audit log and a native /anti slash command.",
   "type": "module",
   "main": "./lib/index.js",
@@ -23,7 +23,7 @@
   ],
   "engines": {
     "node": ">=22",
-    "dsh": ">=0.2.2-rc.1 <0.4.0-0"
+    "dsh": ">=0.2.2-rc.1 <0.5.0-0"
   },
   "dsh": {
     "bundle": {
@@ -36,7 +36,7 @@
       "platform": "web"
     },
     "compatibility": {
-      "dsh": ">=0.2.2-rc.1 <0.4.0-0",
+      "dsh": ">=0.2.2-rc.1 <0.5.0-0",
       "profiles": [
         "desktop",
         "web"
@@ -46,14 +46,16 @@
         "0.3.0-rc.1": "compatible",
         "0.3.0-rc.2": "compatible",
         "0.3.0-rc.3": "compatible",
-        "0.3.0-rc.4": "compatible"
+        "0.3.0-rc.4": "compatible",
+        "0.3.0-rc.5": "compatible",
+        "0.4.0-rc.1": "compatible"
       }
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-client-ui-plugin-manager": "^0.2.0-rc.1 || ^0.3.0-0",
+    "@deepseek-ai/dsh-client-ui-plugin-manager": "^0.2.0-rc.1 || ^0.3.0-0 || ^0.4.0-0",
     "@deepseek-ai/schemastery": ">=3.18.4 <4",
-    "react": "^18.2.0"
+    "react": "^18.2.0 || ^19.0.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-client-ui-plugin-manager": {

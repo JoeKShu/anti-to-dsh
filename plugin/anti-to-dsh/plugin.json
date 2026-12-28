@@ -1,7 +1,7 @@
 {
   "name": "anti-to-dsh",
-  "version": "3.3.1",
-  "description": "Enable Antigravity to orchestrate, supervise, steer live, and independently audit DeepSeek Harness Desktop (DSH v0.2.2+) through the native anti-to-dsh-bridge Cordis plugin and the fully self-contained dsh-bridge CLI bundled in skills/dsh-supervisor/scripts/. v3.3.1 documents D13-D22: PS 5.1 exit codes, preset/permission echo, heartbeat backoff, turn snapshots, --from-cursor [N], FS_AMBIGUOUS_EDIT grace, frozen headers, host edit locks, and hidden-dotfile review.",
+  "version": "3.4.0",
+  "description": "Enable Antigravity to orchestrate, supervise, steer live, and independently audit DeepSeek Harness Desktop (DSH 0.3.0-rc.5 / 0.4.0-rc.1+) through the native anti-to-dsh-bridge Cordis plugin and the fully self-contained dsh-bridge CLI bundled in skills/dsh-supervisor/scripts/. v3.4.0 documents D23-D33: exit code 8 idle timeout, --max-reply-chars default 0, --idle-timeout-secs, --whitelist, state phase/lastEventType/lastActivityAt, new-file line counts and residue warnings, post-compress repeated-read warnings, frozen-header effort/tool budgets, parallel-brief isolation, orchestrator guard/dual-config verification, and large-file split rules.",
   "keywords": [
     "antigravity",
     "deepseek-harness",
